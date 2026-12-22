@@ -32,9 +32,11 @@ Needs Python 3.9 or newer and nothing else. Developed against Claude Code 2.1.33
 | Command | What it does |
 |---|---|
 | `/skill-smith` | Scans new messages and proposes up to 5 rules. You approve, edit, reject or postpone each one |
+| `/skill-smith all` | The same, without the size limit for one scan |
 | `/skill-smith import FILE` | The same, including a Claude or ChatGPT export |
 | `/skill-smith review` | Lists active rules and flags stale, conflicting or ineffective ones |
 | `/skill-smith undo` | Reverses the last applied change |
+| `/skill-smith undo RULE` | Reverses one rule and leaves the others in place |
 
 It runs only when you type the command.
 
@@ -44,16 +46,17 @@ Scripts do what has to be exact: extracting your messages, redacting, counting, 
 
 - A rule is proposed after the same correction in 2 separate sessions, or once if you said it should always apply.
 - Every quote is checked against what you typed. Pasted text, code blocks, quoted text, tool output and subagent messages don't count as evidence.
+- Each scan reads the newest sessions first, up to about 144,000 characters, and the next scan continues with older ones. Plain go-aheads such as "yes, do it" are skipped to save usage.
 - Messages are tracked one by one, so resumed sessions are picked up and forked copies aren't counted twice.
 - A rejected or undone rule comes back only if you make the correction again.
 - Only `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.claude/rules/` and `SKILL.md` files can be written. Settings and hooks can't.
-- Undo restores the original bytes, and tells you what to remove from a chat app. If you edited the file since, it stops and shows you the difference first.
+- Undo restores the original bytes, and tells you what to remove from a chat app. If you edited the file since, only the rule is taken out and your edits stay. If you edited the rule itself, it stops and shows you the difference first.
 
 ## Privacy
 
 - The skill makes no network requests of its own, and transcripts are only read. The ledger, scan state and backups stay in `~/.claude/skill-smith/`, readable only by you.
 - **Claude reads the extracted messages to judge them**, so they go to Anthropic like anything else in a session. That includes messages you wrote to ChatGPT or Codex.
-- Secrets and personal data with a recognisable shape (keys, passwords, emails, phone and card numbers, and so on) are redacted before Claude sees them and again before anything is saved. **Names and other free-form details can't be detected this way.** Claude is told to leave them out, so check the wording before you approve it.
+- Secrets and personal data with a recognisable shape (keys, passwords, emails, phone and card numbers, and so on) in English and Russian are redacted before Claude sees them and again before anything is saved. **Names and other free-form details can't be detected this way.** Claude is told to leave them out, so check the wording before you approve it.
 - Backups are exact copies of your rules files and are not redacted.
 
 ## Limits

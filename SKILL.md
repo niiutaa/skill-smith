@@ -1,14 +1,14 @@
 ---
 name: skill-smith
 description: Finds corrections the user has repeated across past Claude Code, Codex, Claude chat and ChatGPT sessions and turns them into permanent rules, with approval for each one.
-argument-hint: "[import FILE | review | undo]"
+argument-hint: "[all | import FILE | review | undo [RULE]]"
 disable-model-invocation: true
 allowed-tools: Bash(python3 "${CLAUDE_SKILL_DIR}/scripts/extract.py" *)
 ---
 
 # skill-smith
 
-Requested command: `$ARGUMENTS` (empty means scan; `import FILE` means scan with that export). Follow only that section below.
+Requested command: `$ARGUMENTS` (empty means scan; `all` means scan with `--all`; `import FILE` means scan with that export). Follow only that section below.
 
 Scripts, always called with these exact paths:
 - `python3 "${CLAUDE_SKILL_DIR}/scripts/extract.py"`: `scan`, `show`
@@ -24,8 +24,8 @@ Scripts, always called with these exact paths:
 - Never change settings in a chat app. The user pastes and removes those rules.
 
 ## Scan
-1. Run `extract.py scan --exclude-session ${CLAUDE_SESSION_ID}`. Claude Code and Codex are found automatically. Claude chat and ChatGPT need a data export (.zip, folder or `conversations.json`): for `import FILE`, add `--import "FILE"`. Report any `files_not_recognised`. If `codex_files_needing_zstd` is not 0, say how many older Codex sessions were skipped, and that `python3 -m pip install zstandard` lets the scan read them; do not install it yourself. With no new messages, go to step 5.
-2. Run `ledger.py status`, then read every page with `extract.py show --page N`. `before` is what Claude said and did just before the message; `typed` is the user's own words.
+1. Run `extract.py scan --exclude-session ${CLAUDE_SESSION_ID}`. Claude Code and Codex are found automatically. Claude chat and ChatGPT need a data export (.zip, folder or `conversations.json`): for `import FILE`, add `--import "FILE"`. One scan takes the newest sessions, up to about 6 pages; `--all` removes the limit. Report any `files_not_recognised`. If `codex_files_needing_zstd` is not 0, say how many older Codex sessions were skipped, and that `python3 -m pip install zstandard` lets the scan read them; do not install it yourself. With no new messages, go to step 5.
+2. Run `ledger.py status`, then read every page with `extract.py show --page N`. `before` is what Claude said and did just before the message; `typed` is the user's own words. Plain go-aheads such as "yes, do it" are not shown.
 3. Pick out corrections by meaning, not keywords:
    - `explicit`: "no, use pnpm"
    - `reversal`: undoing something Claude did
@@ -39,7 +39,7 @@ Scripts, always called with these exact paths:
      {"msg": "m12", "quote": "no, use pnpm", "kind": "explicit", "always": false}]}]}
    ```
    `quote` is short and copied exactly from `typed`. Set `always` only if the user said in so many words that it should apply from now on.
-5. Run `ledger.py propose`. It applies the threshold and the limit of 5; do not add others. If there are none, say so with the number being watched, and stop.
+5. Run `ledger.py propose`. It applies the threshold and the limit of 5; do not add others. If there are none, say so with the number being watched, and stop. Either way, if `messages_left_for_next_scan` was not 0, end by saying how many older messages are left and that `/skill-smith` again continues with them (`/skill-smith all` reads everything at once and uses more of their limit). If `export_messages_left` was not 0, they must give the same export again.
 6. For each proposal, choose where it goes. `apps` shows where the user corrected it. Use one spec per destination, so each app involved is covered:
    - one project: that project's `CLAUDE.md` (or `AGENTS.md` if that is what it uses). Folders can belong to one project; judge by the work. If the repo is shared with other people, offer `CLAUDE.local.md`
    - several projects: `~/.claude/CLAUDE.md`
@@ -71,4 +71,4 @@ Scripts, always called with these exact paths:
 Repeats come from scans, so if the last scan was a while ago, suggest running `/skill-smith` first.
 
 ## Undo
-Run `ledger.py undo` and report the result, including anything the user must remove from a chat app. If it refuses because the file was edited later, show the diff and use `--force` only if the user agrees. An undone rule is not proposed again unless the user makes the correction again.
+Run `ledger.py undo` for the last change. If the user named a rule, find its id with `ledger.py review` and run `ledger.py undo ID`; if more than one could be meant, ask. Later edits and other rules in the file are kept. Report the result, including anything the user must remove from a chat app. If it refuses because the rule itself was edited by hand, show the diff and use `--force` only if the user agrees. An undone rule is not proposed again unless the user makes the correction again.

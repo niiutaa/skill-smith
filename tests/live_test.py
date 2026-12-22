@@ -28,7 +28,8 @@ def main():
         project = tmp / "web"
         project.mkdir()
         scenario(tmp / "projects", project)
-        env = dict(os.environ, SKILL_SMITH_PROJECTS=str(tmp / "projects"), SKILL_SMITH_DATA=str(tmp / "data"))
+        env = dict(os.environ, SKILL_SMITH_PROJECTS=str(tmp / "projects"), SKILL_SMITH_DATA=str(tmp / "data"),
+                   CODEX_HOME=str(tmp / "codex"))
         ledger = tmp / "data" / "ledger.json"
         print("=== FIRST RUN ===")
         run_skill(project, env)

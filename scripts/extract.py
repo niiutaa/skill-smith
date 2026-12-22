@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Extract messages the user typed, each with the assistant action just before it.
 
-  extract.py scan [--exclude-session ID] [--import EXPORT]   collect unscanned messages into batch.json
-  extract.py show --page N                                   print one page of the batch
+  extract.py scan [--exclude-session ID] [--import EXPORT] [--all]   collect unscanned messages into batch.json
+  extract.py show --page N                                           print one page of the batch
+
+One scan takes the newest sessions, up to MAX_PAGES. The rest stay unscanned for the next one, unless --all is given.
 
 Claude Code and Codex sessions are found automatically. Claude chat and ChatGPT need a data export.
 Nothing is marked as scanned here: `ledger.py record` does that, once the findings are safely stored.
 """
 import argparse
 import json
+import re
 import sys
 from collections import Counter
 from pathlib import Path
@@ -17,6 +20,11 @@ from common import codex_dir, data_dir, now, projects_dir, read_json, redact, sq
 from sources import NeedsZstd, read_claude_code, read_codex, read_export
 
 PAGE_CHARS = 24000
+MAX_PAGES = 6
+# Messages made only of these words approve or report something. They cannot be corrections, so they are not shown.
+GO_AHEAD = set("""yes yep yeah ok okay sure done ready continue proceed go ahead pushed saved published started approve
+approved thanks thank you please do it both all them and upload commit push build fix add
+да ок хорошо готово продолжай продолжи давай спасибо пожалуйста сделай сделано""".split())
 
 
 def project_root(cwd, cache={}):
@@ -32,10 +40,34 @@ def project_root(cwd, cache={}):
     return cache[cwd]
 
 
+def is_go_ahead(m):
+    words = re.findall(r"\w+", m["text"].lower())
+    return m["how"] == "message" and not m["interrupted"] and len(words) <= 6 and set(words) <= GO_AHEAD
+
+
+def newest(messages, limit):
+    """Whole sessions, newest first, until the page limit. Always at least one, so every scan makes progress."""
+    sessions = {}
+    for m in messages:
+        sessions.setdefault(m["session"], []).append(m)
+    chosen, size = [], 0
+    for group in sorted(sessions.values(), key=lambda g: max(m["ts"] for m in g), reverse=True):
+        cost = sum(len(view(m)) for m in group if not is_go_ahead(m))
+        if chosen and size + cost > limit:
+            break
+        chosen += group
+        size += cost
+    return chosen
+
+
 def discover(args):
     """(reader, key, path) for every source, oldest file first within each app."""
     def born(p):
-        return getattr(p.stat(), "st_birthtime", p.stat().st_mtime), str(p)
+        try:
+            st = p.stat()
+        except OSError:
+            return 0, str(p)
+        return getattr(st, "st_birthtime", st.st_mtime), str(p)
     root, codex = projects_dir(), codex_dir()
     # Subagent transcripts live deeper (<session>/subagents/), so this never reads them.
     found = [p for pattern in ("*/*.jsonl", "*/*.jsonl.superseded-*") for p in root.glob(pattern)]
@@ -59,17 +91,17 @@ def scan(args):
     seen, files, messages, unknown, compressed = set(state["seen"]), {}, [], [], 0
     read = skipped = 0
     for reader, key, path in discover(args):
-        st = path.stat()
-        sig = [st.st_size, st.st_mtime_ns]
-        if state["files"].get(key) == sig and not path.is_dir():
-            skipped += 1
-            continue
         try:
+            st = path.stat()
+            sig = [st.st_size, st.st_mtime_ns]
+            if state["files"].get(key) == sig and not path.is_dir():
+                skipped += 1
+                continue
             found, ok = reader(path)
         except NeedsZstd:
             compressed += 1
             continue
-        except (ValueError, KeyError, TypeError, AttributeError):
+        except Exception:  # damaged, unreadable or just deleted: report this file and carry on with the others
             found, ok = [], False
         read += 1
         if not ok:
@@ -81,19 +113,29 @@ def scan(args):
                 seen.add(m["uuid"])
                 cwd = m.pop("cwd")
                 m["project"] = project_root(cwd) if cwd else ""
+                m["file"] = key
                 messages.append(m)
     if not (read or skipped or compressed or args.exclude_session):
         sys.exit("No sessions found to read.")
     if unknown and len(unknown) == read:
-        sys.exit("Format not recognised in any of %d files; nothing was scanned. An app's format may have "
-                 "changed, so sources.py needs updating: %s" % (read, ", ".join(unknown[:5])))
+        sys.exit("Could not read any of %d files; nothing was scanned. They may be unreadable, or an app's format "
+                 "changed and sources.py needs updating: %s" % (read, ", ".join(unknown[:5])))
+    everything = messages
+    if not args.all:
+        messages = newest(messages, MAX_PAGES * PAGE_CHARS)
+    taken = {m["uuid"] for m in messages}
+    left = [m for m in everything if m["uuid"] not in taken]
+    for m in left:  # a file with messages left over must be read again next time
+        files.pop(m["file"], None)
     messages.sort(key=lambda m: (m["session_start"], m["session"], m["ts"]))
     for i, m in enumerate(messages, 1):
         m["id"] = "m%d" % i
     write_json(data_dir() / "batch.json", {"created": now(), "files": files, "messages": messages})
     print(json.dumps({
         "new_messages": len(messages), "by_app": Counter(m["app"] for m in messages),
-        "sessions": len({m["session"] for m in messages}), "pages": len(pages(messages)), "files_read": read,
+        "sessions": len({m["session"] for m in messages}), "pages": len(pages(messages)),
+        "go_aheads_not_shown": sum(map(is_go_ahead, messages)), "messages_left_for_next_scan": len(left),
+        "export_messages_left": sum(m["file"].startswith("export/") for m in left), "files_read": read,
         "files_unchanged": skipped, "files_not_recognised": unknown,
         "codex_files_needing_zstd": compressed}, indent=1))
 
@@ -105,13 +147,15 @@ def view(m):
     flags = [m["how"]] if m["how"] != "message" else []
     flags += [f for f in ("interrupted", "maybe_paste") if m[f]]
     return "%s%s before: %s%s\n  typed: %s" % (
-        m["id"], " (%s)" % ", ".join(flags) if flags else "", said[-200:], " {%s}" % did if did else "",
+        m.get("id", ""), " (%s)" % ", ".join(flags) if flags else "", said[-200:], " {%s}" % did if did else "",
         typed[:400] + " [...]" if m["maybe_paste"] else typed)
 
 
 def pages(messages):
     result, size, last = [], 0, None
     for m in messages:
+        if is_go_ahead(m):
+            continue
         entry = view(m)
         if not result or size + len(entry) > PAGE_CHARS:
             result.append([])
@@ -144,6 +188,7 @@ if __name__ == "__main__":
     p.add_argument("--exclude-session", default="")
     p.add_argument("--import", dest="imports", action="append", default=[], metavar="PATH",
                    help="a Claude or ChatGPT data export: .zip, folder or conversations.json")
+    p.add_argument("--all", action="store_true", help="no page limit")
     p.set_defaults(run=scan)
     p = sub.add_parser("show")
     p.add_argument("--page", type=int, required=True)

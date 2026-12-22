@@ -38,12 +38,15 @@ _REDACTIONS = [
         r"|\bAIza[\w-]{20,}|\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]*")),
     ("secret", re.compile(
         r"(?i)\b(?:bearer\s+|(?:[\w-]*(?:password|passwd|passphrase|secret|api[_ -]?key|access[_ -]?key|token))"
-        r"[\"']?\s*(?:[:=]|\bis\b)\s*)[\"']?(?!\[REDACTED)[^\s\"',;]{6,}")),
+        r"[\"']?\s*(?:[:=]|\bis\b)\s*)[\"']?(?!\[REDACTED)[^\s\"',;]{6,}"
+        r"|\b(?:пароль|парол[яею]|пин-?код|секрет|токен|ключ)\s*(?:[:=—–-]|это\b)\s*[\"'«]?(?!\[REDACTED)[^\s\"'»,;]{4,}")),
+    ("id-number", re.compile(
+        r"(?i)\b(?:паспорт\w*|серия|снилс|инн|passport)\b[^\d\n]{0,20}\d(?:[ -]?\d){5,13}\b")),
     ("email", re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")),
     ("iban", re.compile(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){3,7}(?: ?[A-Z0-9]{1,3})?\b")),
     ("card", re.compile(r"(?<![\w-])\d(?:[ -]?\d){12,18}(?![\w-])")),
     ("ssn", re.compile(r"\b\d{3}-\d{2}-\d{4}\b")),
-    ("phone", re.compile(r"\+\d[\d ().-]{7,}\d|\(?\b\d{3}\)?[ .-]\d{3}[ .-]\d{4}\b")),
+    ("phone", re.compile(r"\+\d[\d ().-]{7,}\d|(?<![\w-])8[ -]?\(?\d{3}\)?(?:[ -]?\d){7}(?![\w-])|\(?\b\d{3}\)?[ .-]\d{3}[ .-]\d{4}\b")),
     ("ip", re.compile(r"\b(?!127\.0\.0\.1\b|0\.0\.0\.0\b)(?:\d{1,3}\.){3}\d{1,3}\b")),
     ("token", re.compile(r"\b(?=[A-Za-z0-9_-]*\d)(?=[A-Za-z0-9_-]*[a-z])(?=[A-Za-z0-9_-]*[A-Z])[A-Za-z0-9_-]{28,}\b")),
     ("token", re.compile(r"\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{32,}\b")),

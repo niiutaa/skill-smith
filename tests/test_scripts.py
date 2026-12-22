@@ -110,7 +110,7 @@ class Extraction(Base):
         folder = self.root / "p"
         folder.mkdir()
         (folder / "x.jsonl").write_text(json.dumps({"type": "user", "body": "new shape"}) + "\n")
-        self.assertIn("not recognised", self.run_script("extract.py", "scan", ok=False))
+        self.assertIn("Could not read any", self.run_script("extract.py", "scan", ok=False))
 
     def test_current_session_is_left_for_later(self):
         s = Session(self.root, self.project, "2026-12-01").me("no, use pnpm")
@@ -147,6 +147,47 @@ class Extraction(Base):
         newer = self.tmp / "newer.json"
         newer.write_text(json.dumps(claude_export() + chatgpt_export()))
         self.assertEqual(self.scan("--import", newer)[0]["new_messages"], 0)
+
+    def test_one_bad_file_does_not_stop_the_scan(self):
+        Session(self.root, self.project, "2026-12-01").me("no, use pnpm")
+        (self.root / "p").mkdir()
+        (self.root / "p" / "gone.jsonl").symlink_to(self.tmp / "nowhere")
+        info, ms = self.scan()
+        self.assertEqual((len(ms), info["files_not_recognised"]), (1, ["p/gone.jsonl"]))
+
+    def test_long_history_is_read_in_parts(self):
+        for day in range(1, 10):
+            s = Session(self.root, self.project, "2026-12-0%d" % day)
+            for i in range(30):
+                s.me("day %d message %d %s" % (day, i, "word " * 200))
+        seen, left = [], None
+        while left != 0:
+            info, ms = self.scan()
+            left = info["messages_left_for_next_scan"]
+            self.assertLessEqual(info["pages"], 7)
+            seen.append({m["text"][:5] for m in ms})
+            self.record(None)
+        self.assertGreater(len(seen), 1)
+        self.assertIn("day 9", seen[0])
+        self.assertEqual(sum(map(len, seen)), 9, "every session is read exactly once")
+        self.assertEqual(self.scan()[0]["new_messages"], 0)
+
+    def test_go_aheads_are_hidden_but_corrections_are_not(self):
+        s = Session(self.root, self.project, "2026-12-01")
+        for text in ("Yes, do it", "да", "yes but use pnpm", "no", "try again"):
+            s.me(text)
+        self.assertEqual(self.scan()[0]["go_aheads_not_shown"], 2)
+        page = self.run_script("extract.py", "show", "--page", "1")
+        self.assertEqual([x.split("typed: ")[1] for x in page.splitlines() if "typed: " in x],
+                         ["yes but use pnpm", "no", "try again"])
+
+    def test_russian_personal_data(self):
+        fakes = ["8 900 " + "555-35-35", "8 (900) " + "555 35 35", "89005" + "553535", "kotik" + "2020", "4509 " + "123456"]
+        text = redact("тел {}, {} или {}. Пароль: {}. Паспорт {}".format(*fakes))
+        for fake in fakes:
+            self.assertNotIn(fake, text)
+        plain = "Убери пароль с экрана, ключ не нужен, 8 слайдов, 1920-е годы"
+        self.assertEqual(redact(plain), plain)
 
     def test_redaction(self):
         # Split so that no scanner mistakes these fakes for real secrets.
@@ -235,7 +276,7 @@ class Ledger(Base):
         self.assertTrue(claude.exists() and codex.exists())
         flags = json.loads(self.run_script("ledger.py", "review"))[0]["flags"]
         self.assertEqual([f.split(":")[0] for f in flags], ["cannot check"])
-        codex.write_text(codex.read_text() + "mine\n")
+        codex.write_text(codex.read_text().replace("Use pnpm", "Prefer pnpm"))
         self.run_script("ledger.py", "undo", ok=False)
         self.assertTrue(claude.exists(), "a refused undo changes nothing")
         self.assertIn("must remove this from ChatGPT", self.run_script("ledger.py", "undo", "--force"))
@@ -251,18 +292,59 @@ class Ledger(Base):
         flags = json.loads(self.run_script("ledger.py", "review"))[0]["flags"]
         self.assertEqual([f.split(":")[0] for f in flags], ["not covered"])
 
-    def test_undo_protects_later_edits(self):
+    def test_undo_keeps_later_edits(self):
         self.record_pnpm()
-        dest = self.project / "CLAUDE.md"
+        path = self.project / "CLAUDE.md"
+        path.write_text("# Web\n")
         self.preview()
         self.run_script("ledger.py", "apply", "use-pnpm")
-        dest.write_text(dest.read_text() + "my own line\n")
-        self.assertIn("my own line", self.run_script("ledger.py", "undo", ok=False))
-        self.assertTrue(dest.exists())
-        self.run_script("ledger.py", "undo", "--force")
-        self.assertFalse(dest.exists())
-        self.assertIn("my own line", next((self.data / "backups").glob("*before-undo*")).read_text())
+        path.write_text(path.read_text() + "\n# Mine\nmy own line\n")
+        self.run_script("ledger.py", "undo")
+        self.assertEqual(path.read_text(), "# Web\n\n# Mine\nmy own line\n")
 
+    def test_undo_stops_if_the_rule_itself_was_edited(self):
+        self.record_pnpm()
+        self.preview()
+        self.run_script("ledger.py", "apply", "use-pnpm")
+        path = self.project / "CLAUDE.md"
+        path.write_text(path.read_text().replace("Use pnpm", "Prefer pnpm"))
+        self.assertIn("Prefer pnpm", self.run_script("ledger.py", "undo", ok=False))
+        self.assertTrue(path.exists())
+        self.run_script("ledger.py", "undo", "--force")
+        self.assertFalse(path.exists())
+        self.assertIn("Prefer pnpm", next((self.data / "backups").glob("*before-undo*")).read_text())
+
+    def test_undo_an_older_rule(self):
+        scenario(self.root, self.project)
+        _, ms = self.scan()
+        ev = [{"msg": self.find(ms, t)["id"], "quote": t, "kind": "explicit"} for t in ("use pnpm", "package-lock")]
+        ids = ("use-pnpm", "other-rule")
+        self.run_script("ledger.py", "record", self.write("f.json", {"corrections": [
+            {"id": i, "summary": "x", "evidence": ev} for i in ids]}))
+        path = self.project / "CLAUDE.md"
+        path.write_text("# Web\n\nOld line.\n")
+        before = path.read_bytes()
+        for i, spec in zip(ids, ({"mode": "replace", "old": "Old line.", "rule": "New line."},
+                                 {"mode": "add", "rule": "Second\nrule."})):
+            self.run_script("ledger.py", "preview", i, self.write("s.json", {"dest": str(path), **spec}))
+            self.run_script("ledger.py", "apply", i)
+        self.run_script("ledger.py", "undo", "use-pnpm")
+        self.assertIn("Old line.", path.read_text())
+        self.assertIn("- Second\n  rule.", path.read_text())
+        self.assertEqual([r["id"] for r in json.loads(self.run_script("ledger.py", "review"))], ["other-rule"])
+        self.run_script("ledger.py", "undo", "use-pnpm", ok=False)
+        self.run_script("ledger.py", "undo")
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_agents_file_hidden_by_claude_file(self):
+        self.record_pnpm()
+        agents, claude = self.project / "AGENTS.md", self.project / "CLAUDE.md"
+        agents.write_text("Be kind.\n")
+        self.assertIn(": at start", self.preview(dest=str(agents)))
+        claude.write_text("Be brief.\n")
+        self.assertIn(": never", self.preview(dest=str(agents)))
+        claude.write_text("@AGENTS.md\nBe brief.\n")
+        self.assertIn(": at start", self.preview(dest=str(agents)))
     def test_apply_writes_only_what_was_previewed(self):
         self.record_pnpm()
         dest = self.project / "CLAUDE.md"

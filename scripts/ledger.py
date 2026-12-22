@@ -8,7 +8,7 @@
   ledger.py apply ID                   write the previewed change (only after approval)
   ledger.py decide ID reject|postpone
   ledger.py review                     active rules, and corrections repeated since
-  ledger.py undo [--force]             reverse the last applied change
+  ledger.py undo [ID] [--force]        reverse the last applied change, or the last one for that correction
 """
 import argparse
 import difflib
@@ -125,6 +125,8 @@ def loads_from(dest, e):
         return "never"
     if (codex_dir() if codex else config_dir()).resolve() in dest.parents:
         return "always"
+    if not codex and dest.name.startswith("AGENTS") and not claude_reads(dest, Path(e["launch"])):
+        return "never"
     base = dest.parent
     for i, part in enumerate(dest.parts):
         if part == ".claude":
@@ -134,6 +136,20 @@ def loads_from(dest, e):
     if base == launch or base in launch.parents:
         return "at start"
     return "only after touching files there" if launch in base.parents and not codex else "never"
+
+
+def claude_reads(agents, launch):
+    """Claude Code reads AGENTS.md only if no project CLAUDE.md applies, or if one imports or links to it."""
+    if agents.name != "AGENTS.md":
+        return False
+    files = [p / n for p in {launch, *launch.parents, agents.parent}
+             for n in ("CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md")]
+    files = [f for f in files if f.exists() and f.parent.resolve() != config_dir().resolve()]
+    return not files or any(
+        f.resolve() == agents
+        or any((f.parent / Path(ref).expanduser()).resolve() == agents
+               for ref in re.findall(r"(?<!\S)@(\S*AGENTS\.md)", read_text(f)))
+        for f in files)
 
 
 def where(e):
@@ -206,7 +222,7 @@ def new_text(spec, before):
         return text.replace(spec["old"], spec["rule"].replace("\n", eol))
     if mode != "add":
         fail("mode must be add, replace or create")
-    bullet = "- " + spec["rule"].strip().replace("\n", eol + "  ")
+    bullet = as_bullet(spec["rule"], eol)
     lines = text.split(eol)
     if SECTION in lines:
         end = lines.index(SECTION) + 1
@@ -220,6 +236,34 @@ def new_text(spec, before):
     if text and not text.endswith(eol):
         text += eol
     return text + (eol if text else "") + SECTION + eol + eol + bullet + eol
+
+
+def as_bullet(rule, eol):
+    return "- " + rule.strip().replace("\n", eol + "  ")
+
+
+def without(spec, text):
+    """The text with only this change reversed, or None if the rule is no longer there exactly as written."""
+    eol = "\r\n" if "\r\n" in text else "\n"
+    if spec["mode"] == "replace":
+        new = spec["rule"].replace("\n", eol)
+        return text.replace(new, spec["old"]) if text.count(new) == 1 else None
+    if spec["mode"] != "add":
+        return None
+    lines, bullet = text.split(eol), as_bullet(spec["rule"], eol).split(eol)
+    n = len(bullet)
+    at = [i for i in range(len(lines)) if lines[i:i + n] == bullet]
+    if len(at) != 1:
+        return None
+    del lines[at[0]:at[0] + n]
+    if SECTION in lines:  # drop the heading too when its last rule is gone
+        start = lines.index(SECTION)
+        end = next((i for i in range(start + 1, len(lines)) if re.match(r"#{1,2} ", lines[i])), len(lines))
+        if not any(line.strip() for line in lines[start + 1:end]):
+            del lines[start:end]
+            while start == len(lines) and lines[-2:] == ["", ""]:
+                lines.pop()
+    return eol.join(lines)
 
 
 def read_text(path):
@@ -310,7 +354,7 @@ def apply(args):
             backup = ensure_private_dir(data_dir() / "backups") / ("%04d-%d-%s" % (number, i, dest.name))
             backup.write_bytes(dest.read_bytes())
             backup.chmod(0o600)
-        parts.append({"dest": str(dest), "backup": str(backup) if backup else None,
+        parts.append({"dest": str(dest), "spec": {k: spec[k] for k in ("mode", "old", "rule") if k in spec}, "backup": str(backup) if backup else None,
                       "made_dirs": [str(p) for p in (dest.parent, *dest.parent.parents) if not p.exists()],
                       "sha_after": sha(after.encode("utf-8"))})
         todo.append((dest, after))
@@ -383,35 +427,51 @@ def review(_):
 
 def undo(args):
     ledger = load()
-    change = next((x for x in reversed(ledger["changes"]) if not x["undone"]), None)
+    if args.id:
+        get(ledger, args.id)
+    active = [x for x in ledger["changes"] if not x["undone"]]
+    change = next((x for x in reversed(active) if args.id in (None, x["correction"])), None)
     if not change:
-        fail("there is nothing to undo")
-    files, edited = [], []
+        fail("there is nothing to undo" + (" for %s" % args.id if args.id else ""))
+    later = {p["dest"] for x in active if x["number"] > change["number"] for p in x["parts"]}
+    todo, blocked = [], []
     for part in change["parts"]:
         if part.get("paste"):
             continue
         dest = Path(part["dest"])
         current = dest.read_bytes() if dest.exists() else None
         original = Path(part["backup"]).read_bytes() if part["backup"] else None
-        files.append((part, dest, current, original))
+        result, saved = original, False
         if current != original and (current is None or sha(current) != part["sha_after"]):
-            edited.append(files[-1])
-    if edited and not args.force:
-        for _, dest, current, original in edited:
+            # The file changed since. Take out only this rule and keep everything else.
+            rest = without(part.get("spec") or {"mode": ""}, current.decode("utf-8")) if current is not None else None
+            if rest is None:
+                blocked.append((dest, current, original))
+                saved = True
+            else:
+                result = rest.encode("utf-8") if rest.strip() or original is not None else None
+        todo.append((part, dest, current, result, saved))
+    if blocked:
+        for dest, current, original in blocked:
             print("\n".join(diff((current or b"").decode("utf-8", "replace"),
                                  (original or b"").decode("utf-8", "replace"), dest)))
-        fail("%s edited after this change. The diff above is what undoing would do, including to those edits. "
-             "Nothing was undone. Ask the user, then use --force" % ", ".join(str(e[1]) for e in edited))
-    for i, (part, dest, current, original) in enumerate(files):
-        if (part, dest, current, original) in edited and current is not None:
+        names = ", ".join(str(x[0]) for x in blocked)
+        if any(str(x[0]) in later for x in blocked):
+            fail("this rule was edited by hand in %s, and later rules were added there. Nothing was undone. The user can "
+                 "delete the rule from the file" % names)
+        if not args.force:
+            fail("this rule was edited by hand in %s. The diff above is what restoring the whole file would do, "
+                 "including to later edits. Nothing was undone. Ask the user, then use --force" % names)
+    for i, (part, dest, current, result, saved) in enumerate(todo):
+        if saved and current is not None:
             kept = ensure_private_dir(data_dir() / "backups") / (
                 "%04d-%d-before-undo-%s" % (change["number"], i, dest.name))
             kept.write_bytes(current)
             kept.chmod(0o600)
             print("Your edited version is saved at %s" % kept)
-        if original is not None:
+        if result is not None:
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(original)
+            dest.write_bytes(result)
         elif current is not None:
             dest.unlink()
             for folder in part["made_dirs"]:
@@ -419,18 +479,18 @@ def undo(args):
                     Path(folder).rmdir()
                 except OSError:
                     break
-        print("Undone: %s is back to how it was%s." % (dest, "" if original is not None else " (removed)"))
+        print("Undone in %s%s" % (dest, " (file removed, as it did not exist before)" if result is None else ""))
     change["undone"] = True
     c = ledger["corrections"][change["correction"]]
-    rule = c.get("rule")
+    print("Rule: %s" % c["rule"])
+    for part in change["parts"]:
+        if part.get("paste"):
+            print("The user must remove this from %s:\n%s" % (PASTE[part["dest"]], c["rule"]))
     if change["previous"]["status"] == "applied":
         c.update(change["previous"])
     else:
         c.update(status="undone", decided_at=now())
     save(ledger)
-    for part in change["parts"]:
-        if part.get("paste"):
-            print("The user must remove this from %s:\n%s" % (PASTE[part["dest"]], rule))
 
 
 if __name__ == "__main__":
@@ -456,6 +516,7 @@ if __name__ == "__main__":
     p.set_defaults(run=decide)
     sub.add_parser("review").set_defaults(run=review)
     p = sub.add_parser("undo")
+    p.add_argument("id", nargs="?")
     p.add_argument("--force", action="store_true")
     p.set_defaults(run=undo)
     a = parser.parse_args()
