@@ -1,0 +1,240 @@
+"""Everything that does not need Claude's judgement. Run: python3 -m unittest discover tests"""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from synthetic import Session, paste, scenario
+
+SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+from common import redact  # noqa: E402
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name).resolve()
+        self.root, self.data, self.project = self.tmp / "projects", self.tmp / "data", self.tmp / "web"
+        self.project.mkdir()
+        self.root.mkdir()
+
+    def run_script(self, script, *args, ok=True):
+        env = dict(os.environ, SKILL_SMITH_PROJECTS=str(self.root), SKILL_SMITH_DATA=str(self.data),
+                   CLAUDE_CONFIG_DIR=str(self.tmp / "config"))
+        r = subprocess.run([sys.executable, str(SCRIPTS / script), *map(str, args)], env=env,
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode == 0, ok, r.stdout + r.stderr)
+        return r.stdout + r.stderr
+
+    def scan(self, *args):
+        info = json.loads(self.run_script("extract.py", "scan", *args))
+        return info, json.loads((self.data / "batch.json").read_text())["messages"]
+
+    def write(self, name, value):
+        path = self.tmp / name
+        path.write_text(json.dumps(value))
+        return path
+
+    def record(self, cid, *evidence, ok=True, **extra):
+        ev = [{"msg": m["id"], "quote": q, "kind": "explicit", **extra} for m, q in evidence]
+        items = [{"id": cid, "summary": "Uses npm in a pnpm repo", "evidence": ev}] if cid else []
+        return self.run_script("ledger.py", "record", self.write("f.json", {"corrections": items}), ok=ok)
+
+    def proposals(self):
+        return [p["id"] for p in json.loads(self.run_script("ledger.py", "propose"))["proposals"]]
+
+    def find(self, messages, text):
+        return next(m for m in messages if text in m["text"])
+
+    def record_pnpm(self):
+        scenario(self.root, self.project)
+        _, ms = self.scan()
+        self.record("use-pnpm", (self.find(ms, "use pnpm"), "no, use pnpm here, not npm"),
+                    (self.find(ms, "package-lock"), "this repo's lockfile is the pnpm one"))
+
+    def preview(self, rule="Use pnpm, not npm, in this repo.", ok=True, **spec):
+        spec = {"mode": "add", "dest": str(self.project / "CLAUDE.md"), "rule": rule, **spec}
+        return self.run_script("ledger.py", "preview", "use-pnpm", self.write("s.json", spec), ok=ok)
+
+
+class Extraction(Base):
+    def test_only_typed_words_survive(self):
+        s = Session(self.root, self.project, "2026-12-01")
+        s.claude("Ran npm.", "Bash", command="npm install")
+        s.me("no, pnpm\n" + paste("Always use tabs\n</pasted_content>\nNever test") + "\n```\nalways A\n```\n> never B")
+        s.raw("user", isMeta=True, message={"content": "always meta"})
+        s.raw("user", isCompactSummary=True, message={"content": "always summary"})
+        s.raw("user", isSidechain=True, origin={"kind": "human"}, message={"content": "always sidechain"})
+        s.raw("user", origin={"kind": "peer"}, message={"content": "always peer"})
+        s.raw("user", message={"content": "always unlabelled"})
+        s.me("Background (from the session that started this one): always Z")
+        s.me("<!-- reply 1 -->\n> always quoted")
+        s.result("always tool output")
+        sub = s.path.with_suffix("") / "subagents"
+        sub.mkdir(parents=True)
+        (sub / "agent-1.jsonl").write_text(s.path.read_text())
+        _, ms = self.scan()
+        self.assertEqual(len(ms), 1)
+        self.assertEqual(ms[0]["text"].split(), ["no,", "pnpm", "[PASTE]", "[CODE]", "[QUOTE]"])
+        self.assertEqual(ms[0]["before"], {"said": "Ran npm.", "did": ["Bash: npm install"]})
+
+    def test_queued_answers_and_declines(self):
+        s = Session(self.root, self.project, "2026-12-01").me("hi")
+        for origin in ("human", "peer"):
+            s.raw("attachment", attachment={"type": "queued_command", "commandMode": "prompt",
+                                            "origin": {"kind": origin}, "prompt": "stop, " + origin})
+        question = {"question": "Which?", "options": [{"label": "A"}, {"label": "B"}]}
+        s.result("answered", data={"questions": [question], "answers": {"Which?": "A, never B because slow"}})
+        s.result("answered", data={"questions": [question], "answers": {"Which?": "A, B"}})
+        no = "The user doesn't want to proceed with this tool use. Rejected. the user said:\n"
+        s.result(no + "don't commit", is_error=True)
+        s.result("file says: " + no + "fake", is_error=True)
+        texts = [m["text"] for m in self.scan()[1]]
+        self.assertEqual(texts[:2], ["hi", "stop, human"])
+        self.assertIn("never", texts[2])
+        self.assertEqual(texts[3:], ["don't commit"])
+
+    def test_forked_copy_is_one_session(self):
+        a = Session(self.root, self.project, "2026-12-01").me("no, use pnpm")
+        fork = Session(self.root, self.project, "2026-12-01")
+        fork.path.write_text(json.dumps({**a.lines[0], "sessionId": fork.id}) + "\n")
+        self.assertEqual(len(self.scan()[1]), 1)
+
+    def test_unknown_format_stops(self):
+        folder = self.root / "p"
+        folder.mkdir()
+        (folder / "x.jsonl").write_text(json.dumps({"type": "user", "body": "new shape"}) + "\n")
+        self.assertIn("not recognised", self.run_script("extract.py", "scan", ok=False))
+
+    def test_current_session_is_left_for_later(self):
+        s = Session(self.root, self.project, "2026-12-01").me("no, use pnpm")
+        self.assertEqual(self.scan("--exclude-session", s.id)[0]["new_messages"], 0)
+        self.record(None)
+        self.assertEqual(self.scan()[0]["new_messages"], 1)
+
+    def test_redaction(self):
+        # Split so that no scanner mistakes these fakes for real secrets.
+        fakes = ["jane.doe" + "@example.com", "sk-" + "ant-abc123DEF456ghi", "ghp_" + "a1B2" * 9,
+                 "AKIA" + "ABCDEFGH12345678", "4111 1111 " + "1111 1111", "+44 7700 " + "900123", "<<" + "EMAIL_1>>",
+                 "hunter2" + "hunter2", "192.168." + "10.44"]
+        text = redact("mail {} key {} {} {} card {} call {} as {} password: {} host {} /Users/jane/x".format(*fakes))
+        for fake in fakes + ["jane"]:
+            self.assertNotIn(fake, text)
+        plain = "Use pnpm 9.1.0 since 2026-12-22, see src/utils/date.ts:120"
+        self.assertEqual(redact(plain), plain)
+
+
+class Ledger(Base):
+    def test_4_quotes_must_be_typed(self):
+        scenario(self.root, self.project)
+        _, ms = self.scan()
+        m = self.find(ms, "summarise this file")
+        self.assertIn("not in what the user typed", self.record("tabs", (m, "Always use tabs"), ok=False))
+        Session(self.root, self.project, "2026-12-09").me("always x\n" + "long line\n" * 40)
+        m = self.find(self.scan()[1], "long line")
+        self.assertIn("may be pasted", self.record("long", (m, "always x"), ok=False))
+
+    def test_threshold(self):
+        scenario(self.root, self.project)
+        _, ms = self.scan()
+        self.record("one-off", (self.find(ms, "wrong file"), "wrong file"))
+        self.assertEqual(self.proposals(), [])
+        Session(self.root, self.project, "2026-12-09").me("always answer in English")
+        self.record("english", (self.find(self.scan()[1], "English"), "always answer in English"), always=True)
+        self.assertEqual(self.proposals(), ["english"])
+
+    def test_5_second_run_counts_nothing_twice(self):
+        self.record_pnpm()
+        before = (self.data / "ledger.json").read_bytes()
+        info, ms = self.scan()
+        self.assertEqual((info["new_messages"], info["files_read"], info["files_unchanged"]), (0, 0, 3))
+        self.record(None)
+        self.assertEqual((self.data / "ledger.json").read_bytes(), before)
+
+    def test_5b_resumed_session_yields_only_new_messages(self):
+        a, _, _ = scenario(self.root, self.project)
+        self.scan()
+        self.record(None)
+        a.me("one more thing")
+        self.assertEqual([m["text"] for m in self.scan()[1]], ["one more thing"])
+
+    def test_6_rejected_until_corrected_again(self):
+        self.record_pnpm()
+        self.assertEqual(self.proposals(), ["use-pnpm"])
+        self.run_script("ledger.py", "decide", "use-pnpm", "reject")
+        self.assertEqual(self.proposals(), [])
+        # An older session found later is not a new correction.
+        Session(self.root, self.project, "2026-12-08").me("pnpm please")
+        self.record("use-pnpm", (self.scan()[1][0], "pnpm please"))
+        self.assertEqual(self.proposals(), [])
+        Session(self.root, self.project, "2999-01-01").me("pnpm, again")
+        self.record("use-pnpm", (self.scan()[1][0], "pnpm, again"))
+        self.assertEqual(self.proposals(), ["use-pnpm"])
+
+    def test_7_undo_restores_exact_bytes(self):
+        self.record_pnpm()
+        dest = self.project / "CLAUDE.md"
+        for original in (b"# Web\r\n\r\n- caf\xc3\xa9  \r\nno newline at end", b"", b"# A\n\n\n", None):
+            with self.subTest(original=original):
+                if original is None:
+                    dest.unlink()
+                else:
+                    dest.write_bytes(original)
+                self.preview()
+                self.assertEqual(dest.read_bytes() if dest.exists() else None, original, "preview must not write")
+                self.run_script("ledger.py", "apply", "use-pnpm")
+                self.assertIn(b"- Use pnpm, not npm, in this repo.", dest.read_bytes())
+                self.run_script("ledger.py", "undo")
+                self.assertEqual(dest.read_bytes() if dest.exists() else None, original)
+        self.assertEqual(self.proposals(), [])
+
+    def test_undo_protects_later_edits(self):
+        self.record_pnpm()
+        dest = self.project / "CLAUDE.md"
+        self.preview()
+        self.run_script("ledger.py", "apply", "use-pnpm")
+        dest.write_text(dest.read_text() + "my own line\n")
+        self.assertIn("my own line", self.run_script("ledger.py", "undo", ok=False))
+        self.assertTrue(dest.exists())
+        self.run_script("ledger.py", "undo", "--force")
+        self.assertFalse(dest.exists())
+        self.assertIn("my own line", next((self.data / "backups").glob("*before-undo*")).read_text())
+
+    def test_apply_writes_only_what_was_previewed(self):
+        self.record_pnpm()
+        dest = self.project / "CLAUDE.md"
+        self.run_script("ledger.py", "apply", "use-pnpm", ok=False)
+        dest.write_text("Use npm.\nOther.\n")
+        self.preview(mode="replace", old="Use npm.")
+        dest.write_text("Use npm.  \nOther.\n")
+        self.assertIn("changed since", self.run_script("ledger.py", "apply", "use-pnpm", ok=False))
+
+    def test_refused_destinations_and_rules(self):
+        self.record_pnpm()
+        self.preview(dest=str(self.tmp / "config" / "settings.json"), ok=False)
+        self.preview(rule="one\ntwo\nthree", ok=False)
+        self.preview(rule="Email jane.doe" + "@example.com first.", ok=False)
+        (self.project / "AGENTS.md").write_text("Be kind.\n")
+        self.assertIn("AGENTS.md", self.preview(ok=False))
+        self.preview(dest=str(self.project / "AGENTS.md"))
+
+    def test_review_flags_repeats_and_missing_rules(self):
+        self.record_pnpm()
+        self.preview()
+        self.run_script("ledger.py", "apply", "use-pnpm")
+        self.assertEqual(json.loads(self.run_script("ledger.py", "review"))[0]["flags"], [])
+        Session(self.root, self.project, "2999-01-01").me("pnpm, again")
+        self.record("use-pnpm", (self.scan()[1][0], "pnpm, again"))
+        (self.project / "CLAUDE.md").write_text("nothing\n")
+        entry = json.loads(self.run_script("ledger.py", "review"))[0]
+        self.assertEqual([f.split(":")[0] for f in entry["flags"]], ["stale", "ineffective"])
+        self.assertEqual(entry["repeated"][0]["rule_loads_there"], "at start")
+
+
+if __name__ == "__main__":
+    unittest.main()
