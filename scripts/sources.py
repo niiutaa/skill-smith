@@ -63,7 +63,8 @@ def open_text(path):
     except ImportError:
         pass
     if shutil.which("zstd"):
-        raw = subprocess.run(["zstd", "-dcq", str(path)], stdout=subprocess.PIPE, check=True).stdout
+        raw = subprocess.run(["zstd", "-dcq", str(path)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             check=True).stdout
         return io.StringIO(raw.decode("utf-8", "replace"))
     raise NeedsZstd
 
