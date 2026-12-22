@@ -19,6 +19,8 @@ For the chat apps, request a data export in the app's settings, then run `/skill
 
 ## Install
 
+You need a [license](#license) to install and use skill-smith.
+
 ```bash
 git clone https://github.com/niiutaa/skill-smith.git ~/.claude/skills/skill-smith
 ```
@@ -74,3 +76,9 @@ These cover the scripts using synthetic transcripts. To test Claude's judgement 
 ```bash
 python3 tests/live_test.py
 ```
+
+## License
+
+Copyright (c) 2026 Nikita. All rights reserved.
+
+skill-smith is not free software. You may read the code here, but any use, personal or commercial, needs a paid license or written permission, and so does copying, modifying or redistributing it. See [LICENSE](LICENSE), and [open an issue](https://github.com/niiutaa/skill-smith/issues) to get a license.
