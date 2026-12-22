@@ -18,12 +18,17 @@ import re
 import sys
 from pathlib import Path
 
-from common import (config_dir, data_dir, ensure_private_dir, has_secret, now, read_json, redact, squash,
+from common import (codex_dir, config_dir, data_dir, ensure_private_dir, has_secret, now, read_json, redact, squash,
                     write_json)
 
 SECTION = "## Rules learned from corrections"
 KINDS = ("explicit", "reversal", "repeat", "preference")
 MIN_SESSIONS = 2
+# Apps whose rules live in an account setting. The user pastes and removes these; nothing here can.
+PASTE = {
+    "claude-chat": "Claude: Settings > Your Claude (or Account) > Instructions",
+    "chatgpt": "ChatGPT: Settings > Personalization > Custom instructions",
+}
 
 
 def fail(message):
@@ -92,7 +97,7 @@ def record(args):
             added += 1
             c["evidence"].append({
                 "uuid": m["uuid"], "ts": m["ts"], "session": m["session"], "session_start": m["session_start"],
-                "project": m["project"], "launch": m["launch"], "kind": e["kind"], "always": bool(e.get("always")),
+                "project": m["project"], "launch": m["launch"], "app": m["app"], "kind": e["kind"], "always": bool(e.get("always")),
                 "quote": redact(quote)[:200]})
         if not c["evidence"]:
             fail("%s has no evidence" % cid)
@@ -108,29 +113,41 @@ def record(args):
     print("Recorded %d new corrections; %d messages marked as scanned." % (added, len(by_id)))
 
 
-def loads_from(dest, launch):
-    """Does an instructions file at dest load for a session started in launch?"""
-    home = config_dir().resolve()
-    dest, launch = Path(dest).expanduser().resolve(), Path(launch).resolve()
-    if home in dest.parents:
+def loads_from(dest, e):
+    """Does a rule kept at dest reach the kind of session this correction came from?"""
+    if dest in PASTE or e["app"] in PASTE:
+        return "always, once pasted" if dest == e["app"] else "never"
+    dest = Path(dest).expanduser().resolve()
+    if dest.name == "SKILL.md":
+        return "when the skill is used"
+    codex = e["app"] == "codex"
+    if codex != dest.name.startswith("AGENTS") and (codex or codex_dir().resolve() in dest.parents):
+        return "never"
+    if (codex_dir() if codex else config_dir()).resolve() in dest.parents:
         return "always"
     base = dest.parent
     for i, part in enumerate(dest.parts):
         if part == ".claude":
             base = Path(*dest.parts[:i])
             break
+    launch = Path(e["launch"]).resolve()
     if base == launch or base in launch.parents:
         return "at start"
-    return "only after touching files there" if launch in base.parents else "never"
+    return "only after touching files there" if launch in base.parents and not codex else "never"
+
+
+def where(e):
+    return "%s, %s" % (e["app"], e["launch"]) if e["launch"] else e["app"]
 
 
 def summarise(cid, c):
     ev = sorted(c["evidence"], key=lambda e: e["ts"])
     return {
         "id": cid, "summary": c["summary"], "status": c["status"], "count": len(ev), "sessions": len(sessions(ev)),
-        "said_always": any(e["always"] for e in ev), "projects": sorted({e["project"] for e in ev}),
-        "started_in": sorted({e["launch"] for e in ev}),
-        "evidence": [{"date": e["ts"][:10], "session": e["session"][:8], "project": Path(e["project"]).name,
+        "said_always": any(e["always"] for e in ev), "projects": sorted({e["project"] for e in ev} - {""}),
+        "apps": sorted({e["app"] for e in ev}), "started_in": sorted({where(e) for e in ev}),
+        "evidence": [{"date": e["ts"][:10], "app": e["app"], "session": e["session"][-8:],
+                      "project": Path(e["project"]).name,
                       "quote": e["quote"]} for e in ev]}
 
 
@@ -157,12 +174,15 @@ def propose(args):
 
 def check_destination(dest):
     parts = dest.parts
-    ok = (dest.name in ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md")
+    ok = (dest.name in ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "AGENTS.override.md")
           or (dest.suffix == ".md" and any(parts[i:i + 2] == (".claude", "rules") for i in range(len(parts))))
           or (dest.name == "SKILL.md" and "skills" in parts)
           or (config_dir() / "rules" in dest.parents and dest.suffix == ".md"))
     if not ok or dest.resolve().suffix != ".md":
         fail("%s is not a rules file or a skill. Settings and hooks are never written here" % dest)
+    override = dest.with_name("AGENTS.override.md")
+    if dest.name == "AGENTS.md" and override.exists() and override.read_text(encoding="utf-8").strip():
+        fail("Codex ignores this AGENTS.md because %s exists. Use that file as the destination" % override)
     if dest.name in ("CLAUDE.md", "CLAUDE.local.md") and not dest.exists() and config_dir() != dest.parent:
         folders = [dest.parent, *dest.parent.parents]
         if (any((p / "AGENTS.md").exists() for p in folders)
@@ -215,26 +235,50 @@ def changed_lines(d):
     return [line for line in d[2:] if line[:1] in "+-"]
 
 
-def preview(args):
-    c = get(load(), args.id)
-    spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
-    dest = Path(spec["dest"]).expanduser()
-    if not dest.is_absolute():
-        fail("the destination must be an absolute path")
-    spec["dest"] = str(dest)
-    check_destination(dest)
+def check_text(spec):
     rule = spec.get("rule", "").strip()
     if not rule or rule.count("\n") > 1 or len(rule) > 320:
         fail("a rule must be one or two lines, at most 320 characters")
     if has_secret(rule) or has_secret(spec.get("content", "")):
         fail("the text contains something that looks like a secret or personal data")
-    before = read_text(dest)
-    d = diff(before, new_text(spec, before), dest)
-    write_json(data_dir() / "pending" / (args.id + ".json"), {"spec": spec, "lines": changed_lines(d)})
-    print("\n".join(d))
-    print("\nLoads for sessions started in:")
-    for launch in sorted({e["launch"] for e in c["evidence"]}):
-        print("  %s: %s" % (launch, "skill, when used" if dest.name == "SKILL.md" else loads_from(dest, launch)))
+
+
+def preview(args):
+    c = get(load(), args.id)
+    specs = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+    specs = specs if isinstance(specs, list) else [specs]
+    parts = []
+    for spec in specs:
+        check_text(spec)
+        if spec["dest"] in PASTE:
+            spec["mode"] = "paste"
+            lines = []
+            print("Paste into %s\n+%s" % (PASTE[spec["dest"]], spec["rule"].strip()))
+        else:
+            dest = Path(spec["dest"]).expanduser()
+            if not dest.is_absolute():
+                fail("the destination must be an absolute path, or one of: " + ", ".join(PASTE))
+            spec["dest"] = str(dest)
+            check_destination(dest)
+            before = read_text(dest)
+            d = diff(before, new_text(spec, before), dest)
+            lines = changed_lines(d)
+            print("\n".join(d))
+        print()
+        parts.append({"spec": spec, "lines": lines})
+    if len({p["spec"]["dest"] for p in parts}) < len(parts):
+        fail("each destination can appear only once per change")
+    write_json(data_dir() / "pending" / (args.id + ".json"), {"parts": parts})
+    print("Does it load where the corrections happened?")
+    for e in {where(e): e for e in c["evidence"]}.values():
+        print("  %s: %s" % (where(e), best(specs, e)))
+
+
+def best(places, e):
+    """The most reliable way any of these places reaches sessions like e's."""
+    order = ("always", "always, once pasted", "at start", "only after touching files there", "when the skill is used",
+             "never")
+    return min((loads_from(p["dest"], e) for p in places), key=order.index)
 
 
 def sha(data):
@@ -248,32 +292,45 @@ def apply(args):
     pending = read_json(pending_path, None)
     if pending is None:
         fail("preview this change first")
-    spec = pending["spec"]
-    dest = Path(spec["dest"])
-    check_destination(dest)
-    before = read_text(dest)
-    after = new_text(spec, before)
-    if changed_lines(diff(before, after, dest)) != pending["lines"]:
-        fail("the file changed since the preview. Preview again and get approval again")
     number = len(ledger["changes"]) + 1
-    backup = None
-    if before is not None:
-        backup = ensure_private_dir(data_dir() / "backups") / ("%04d-%s" % (number, dest.name))
-        backup.write_bytes(dest.read_bytes())
-        backup.chmod(0o600)
-    made = [str(p) for p in dest.parent.parents if not p.exists()]
-    if not dest.parent.exists():
-        made.insert(0, str(dest.parent))
+    todo, parts = [], []
+    for i, part in enumerate(pending["parts"]):  # check every destination before writing to any
+        spec = part["spec"]
+        if spec["mode"] == "paste":
+            parts.append({"dest": spec["dest"], "paste": True})
+            continue
+        dest = Path(spec["dest"])
+        check_destination(dest)
+        before = read_text(dest)
+        after = new_text(spec, before)
+        if changed_lines(diff(before, after, dest)) != part["lines"]:
+            fail("%s changed since the preview. Preview again and get approval again" % dest)
+        backup = None
+        if before is not None:
+            backup = ensure_private_dir(data_dir() / "backups") / ("%04d-%d-%s" % (number, i, dest.name))
+            backup.write_bytes(dest.read_bytes())
+            backup.chmod(0o600)
+        parts.append({"dest": str(dest), "backup": str(backup) if backup else None,
+                      "made_dirs": [str(p) for p in (dest.parent, *dest.parent.parents) if not p.exists()],
+                      "sha_after": sha(after.encode("utf-8"))})
+        todo.append((dest, after))
     ledger["changes"].append({
-        "number": number, "correction": args.id, "dest": str(dest), "backup": str(backup) if backup else None,
-        "made_dirs": made, "sha_after": sha(after.encode("utf-8")), "applied_at": now(), "undone": False,
-        "previous": {k: c.get(k) for k in ("status", "rule", "dest", "applied_at", "decided_at")}})
-    c.update(status="applied", rule=spec["rule"].strip(), dest=str(dest), applied_at=now())
+        "number": number, "correction": args.id, "parts": parts, "applied_at": now(), "undone": False,
+        "previous": {k: c.get(k) for k in ("status", "rule", "places", "applied_at", "decided_at")}})
+    places = [{"dest": p["spec"]["dest"], "rule": p["spec"]["rule"].strip()} for p in pending["parts"]]
+    changed = {p["dest"] for p in places}
+    places += [p for p in c.get("places") or [] if p["dest"] not in changed]
+    c.update(status="applied", rule=places[0]["rule"], places=places, applied_at=now())
     save(ledger)  # recorded before writing, so an interrupted write can still be undone
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_bytes(after.encode("utf-8"))
+    for dest, after in todo:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(after.encode("utf-8"))
+        print("Written to %s" % dest)
+    for part in pending["parts"]:
+        if part["spec"]["mode"] == "paste":
+            print("The user must now paste this into %s:\n%s" % (PASTE[part["spec"]["dest"]], part["spec"]["rule"]))
     pending_path.unlink()
-    print("Applied to %s. Undo with /skill-smith undo." % dest)
+    print("Undo with /skill-smith undo.")
 
 
 def decide(args):
@@ -299,21 +356,27 @@ def review(_):
     for cid, c in load()["corrections"].items():
         if c["status"] != "applied":
             continue
-        dest = Path(c["dest"])
-        text = read_text(dest)
         again, older = repeats(c)
-        wanted = squash(c["rule"])
         flags = []
-        if text is None:
-            flags.append("stale: the file is gone")
-        elif wanted not in squash(text):
-            flags.append("stale: the rule was edited or removed by hand")
-        if again:
-            flags.append("ineffective: corrected again %d time(s) since" % len(again))
-        out.append({"id": cid, "rule": c["rule"], "dest": c["dest"], "applied": c["applied_at"][:10], "flags": flags,
-                    "repeated": [{"date": e["ts"][:10], "started_in": e["launch"], "quote": e["quote"],
-                                  "rule_loads_there": "skill, when used" if dest.name == "SKILL.md"
-                                  else loads_from(dest, e["launch"])} for e in again],
+        for place in c["places"]:
+            if place["dest"] in PASTE:
+                flags.append("cannot check: ask the user whether it is still in %s" % PASTE[place["dest"]])
+                continue
+            text = read_text(Path(place["dest"]))
+            if text is None:
+                flags.append("stale: %s is gone" % place["dest"])
+            elif squash(place["rule"]) not in squash(text):
+                flags.append("stale: the rule was edited or removed by hand in %s" % place["dest"])
+        reached = [e for e in again if best(c["places"], e) != "never"]
+        if reached:
+            flags.append("ineffective: corrected again %d time(s) where the rule loads" % len(reached))
+        if len(reached) < len(again):
+            flags.append("not covered: corrected again %d time(s) where the rule does not load"
+                         % (len(again) - len(reached)))
+        out.append({"id": cid, "rule": c["rule"], "places": [p["dest"] for p in c["places"]],
+                    "applied": c["applied_at"][:10], "flags": flags,
+                    "repeated": [{"date": e["ts"][:10], "where": where(e), "quote": e["quote"],
+                                  "rule_loads_there": best(c["places"], e)} for e in again],
                     "repeated_in_sessions_older_than_rule": len(older)})
     dump(out)
 
@@ -323,38 +386,51 @@ def undo(args):
     change = next((x for x in reversed(ledger["changes"]) if not x["undone"]), None)
     if not change:
         fail("there is nothing to undo")
-    dest = Path(change["dest"])
-    current = dest.read_bytes() if dest.exists() else None
-    original = Path(change["backup"]).read_bytes() if change["backup"] else None
-    if current != original and (current is None or sha(current) != change["sha_after"]):
-        if not args.force:
+    files, edited = [], []
+    for part in change["parts"]:
+        if part.get("paste"):
+            continue
+        dest = Path(part["dest"])
+        current = dest.read_bytes() if dest.exists() else None
+        original = Path(part["backup"]).read_bytes() if part["backup"] else None
+        files.append((part, dest, current, original))
+        if current != original and (current is None or sha(current) != part["sha_after"]):
+            edited.append(files[-1])
+    if edited and not args.force:
+        for _, dest, current, original in edited:
             print("\n".join(diff((current or b"").decode("utf-8", "replace"),
                                  (original or b"").decode("utf-8", "replace"), dest)))
-            fail("%s was edited after this change. The diff above is what undoing would do, including to those "
-                 "edits. Ask the user, then use --force" % dest)
-        if current is not None:
-            kept = ensure_private_dir(data_dir() / "backups") / ("%04d-before-undo-%s" % (change["number"], dest.name))
+        fail("%s edited after this change. The diff above is what undoing would do, including to those edits. "
+             "Nothing was undone. Ask the user, then use --force" % ", ".join(str(e[1]) for e in edited))
+    for i, (part, dest, current, original) in enumerate(files):
+        if (part, dest, current, original) in edited and current is not None:
+            kept = ensure_private_dir(data_dir() / "backups") / (
+                "%04d-%d-before-undo-%s" % (change["number"], i, dest.name))
             kept.write_bytes(current)
             kept.chmod(0o600)
             print("Your edited version is saved at %s" % kept)
-    if original is not None:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(original)
-    elif current is not None:
-        dest.unlink()
-        for folder in change["made_dirs"]:
-            try:
-                Path(folder).rmdir()
-            except OSError:
-                break
+        if original is not None:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(original)
+        elif current is not None:
+            dest.unlink()
+            for folder in part["made_dirs"]:
+                try:
+                    Path(folder).rmdir()
+                except OSError:
+                    break
+        print("Undone: %s is back to how it was%s." % (dest, "" if original is not None else " (removed)"))
     change["undone"] = True
     c = ledger["corrections"][change["correction"]]
+    rule = c.get("rule")
     if change["previous"]["status"] == "applied":
         c.update(change["previous"])
     else:
         c.update(status="undone", decided_at=now())
     save(ledger)
-    print("Undone: %s is back to how it was%s." % (dest, "" if original is not None else " (removed)"))
+    for part in change["parts"]:
+        if part.get("paste"):
+            print("The user must remove this from %s:\n%s" % (PASTE[part["dest"]], rule))
 
 
 if __name__ == "__main__":

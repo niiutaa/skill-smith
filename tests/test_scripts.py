@@ -5,9 +5,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
-from synthetic import Session, paste, scenario
+from synthetic import Session, chatgpt_export, claude_export, codex_session, paste, scenario
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -25,7 +26,7 @@ class Base(unittest.TestCase):
 
     def run_script(self, script, *args, ok=True):
         env = dict(os.environ, SKILL_SMITH_PROJECTS=str(self.root), SKILL_SMITH_DATA=str(self.data),
-                   CLAUDE_CONFIG_DIR=str(self.tmp / "config"))
+                   CLAUDE_CONFIG_DIR=str(self.tmp / "config"), CODEX_HOME=str(self.tmp / "codex"))
         r = subprocess.run([sys.executable, str(SCRIPTS / script), *map(str, args)], env=env,
                            capture_output=True, text=True)
         self.assertEqual(r.returncode == 0, ok, r.stdout + r.stderr)
@@ -117,6 +118,36 @@ class Extraction(Base):
         self.record(None)
         self.assertEqual(self.scan()[0]["new_messages"], 1)
 
+    def test_codex(self):
+        folder = self.tmp / "codex" / "sessions" / "2026" / "12" / "01"
+        files = "\n# Files mentioned by the user:\n\n## never.txt: /x/never.txt\n\n## My request for Codex:\nno, use pnpm"
+        codex_session(folder, self.project, "one", ["add date-fns", files])
+        codex_session(folder, self.project, "two", ["always subagent"], thread_source="subagent")
+        info, ms = self.scan()
+        self.assertEqual([(m["app"], m["text"]) for m in ms], [("codex", "add date-fns"), ("codex", "no, use pnpm")])
+        self.assertEqual(ms[1]["before"], {"said": "Done.", "did": ["Command: npm install"]})
+        self.assertEqual((ms[1]["project"], ms[1]["ts"][:10]), (str(self.project), "2026-12-01"))
+        (folder / "rollout-old.jsonl.zst").write_bytes(b"\x28\xb5\x2f\xfdbroken")
+        info, _ = self.scan()
+        self.assertEqual(info["codex_files_needing_zstd"] + len(info["files_not_recognised"]), 1)
+
+    def test_chat_exports(self):
+        claude, gpt = self.tmp / "conversations.json", self.tmp / "gpt.zip"
+        claude.write_text(json.dumps(claude_export()))
+        with zipfile.ZipFile(gpt, "w") as z:
+            z.writestr("conversations-000.json", json.dumps(chatgpt_export()))
+            z.writestr("user.json", "{}")
+        info, ms = self.scan("--import", claude, "--import", gpt)
+        got = {m["app"]: (m["text"], m["before"]["said"], m["ts"]) for m in ms}
+        self.assertEqual(len(ms), 2)
+        self.assertEqual(got["claude-chat"], ("shorter answers please", "A long answer.", "2026-12-01T10:00:00.123Z"))
+        self.assertEqual(got["chatgpt"], ("again, keep it short", "Another long answer.", "2026-12-02T00:00:00.500Z"))
+        self.record(None)
+        # A newer export of the same chats adds nothing.
+        newer = self.tmp / "newer.json"
+        newer.write_text(json.dumps(claude_export() + chatgpt_export()))
+        self.assertEqual(self.scan("--import", newer)[0]["new_messages"], 0)
+
     def test_redaction(self):
         # Split so that no scanner mistakes these fakes for real secrets.
         fakes = ["jane.doe" + "@example.com", "sk-" + "ant-abc123DEF456ghi", "ghp_" + "a1B2" * 9,
@@ -193,6 +224,33 @@ class Ledger(Base):
                 self.assertEqual(dest.read_bytes() if dest.exists() else None, original)
         self.assertEqual(self.proposals(), [])
 
+    def test_one_approval_covers_several_apps(self):
+        self.record_pnpm()
+        claude, codex = self.project / "CLAUDE.md", self.tmp / "codex" / "AGENTS.md"
+        rule = "Use pnpm, not npm."
+        spec = self.write("s.json", [{"mode": "add", "dest": str(claude), "rule": rule},
+                                     {"mode": "add", "dest": str(codex), "rule": rule}, {"dest": "chatgpt", "rule": rule}])
+        self.run_script("ledger.py", "preview", "use-pnpm", spec)
+        self.assertIn("paste this into ChatGPT", self.run_script("ledger.py", "apply", "use-pnpm"))
+        self.assertTrue(claude.exists() and codex.exists())
+        flags = json.loads(self.run_script("ledger.py", "review"))[0]["flags"]
+        self.assertEqual([f.split(":")[0] for f in flags], ["cannot check"])
+        codex.write_text(codex.read_text() + "mine\n")
+        self.run_script("ledger.py", "undo", ok=False)
+        self.assertTrue(claude.exists(), "a refused undo changes nothing")
+        self.assertIn("must remove this from ChatGPT", self.run_script("ledger.py", "undo", "--force"))
+        self.assertFalse(claude.exists() or codex.exists())
+
+    def test_repeat_in_an_uncovered_app(self):
+        self.record_pnpm()
+        self.preview()
+        self.run_script("ledger.py", "apply", "use-pnpm")
+        export = self.tmp / "conversations.json"
+        export.write_text(json.dumps(claude_export("2999-01-01")))
+        self.record("use-pnpm", (self.scan("--import", export)[1][0], "shorter answers"))
+        flags = json.loads(self.run_script("ledger.py", "review"))[0]["flags"]
+        self.assertEqual([f.split(":")[0] for f in flags], ["not covered"])
+
     def test_undo_protects_later_edits(self):
         self.record_pnpm()
         dest = self.project / "CLAUDE.md"
@@ -222,6 +280,8 @@ class Ledger(Base):
         (self.project / "AGENTS.md").write_text("Be kind.\n")
         self.assertIn("AGENTS.md", self.preview(ok=False))
         self.preview(dest=str(self.project / "AGENTS.md"))
+        (self.project / "AGENTS.override.md").write_text("Mine.\n")
+        self.assertIn("override", self.preview(dest=str(self.project / "AGENTS.md"), ok=False))
 
     def test_review_flags_repeats_and_missing_rules(self):
         self.record_pnpm()

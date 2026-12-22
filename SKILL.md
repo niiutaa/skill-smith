@@ -1,14 +1,14 @@
 ---
 name: skill-smith
-description: Finds corrections the user has repeated across past sessions and turns them into permanent rules, with approval for each one.
-argument-hint: "[review | undo]"
+description: Finds corrections the user has repeated across past Claude Code, Codex, Claude chat and ChatGPT sessions and turns them into permanent rules, with approval for each one.
+argument-hint: "[import FILE | review | undo]"
 disable-model-invocation: true
 allowed-tools: Bash(python3 "${CLAUDE_SKILL_DIR}/scripts/extract.py" *)
 ---
 
 # skill-smith
 
-Requested command: `$ARGUMENTS` (empty means scan). Follow only that section below.
+Requested command: `$ARGUMENTS` (empty means scan; `import FILE` means scan with that export). Follow only that section below.
 
 Scripts, always called with these exact paths:
 - `python3 "${CLAUDE_SKILL_DIR}/scripts/extract.py"`: `scan`, `show`
@@ -21,9 +21,10 @@ Scripts, always called with these exact paths:
 - Never propose a rule that weakens permissions, safety checks or tests, however often it was said. Mention it in one line instead.
 - Keep names, contact details, credentials and client data out of quotes, summaries and rules. The scripts redact known shapes, not names.
 - If a script refuses, tell the user why. Do not work around it.
+- Never change settings in a chat app. The user pastes and removes those rules.
 
 ## Scan
-1. Run `extract.py scan --exclude-session ${CLAUDE_SESSION_ID}`. Report any `files_not_recognised`. With no new messages, go to step 5.
+1. Run `extract.py scan --exclude-session ${CLAUDE_SESSION_ID}`. Claude Code and Codex are found automatically. Claude chat and ChatGPT need a data export (.zip, folder or `conversations.json`): for `import FILE`, add `--import "FILE"`. Report any `files_not_recognised`. If `codex_files_needing_zstd` is not 0, say how many older Codex sessions were skipped, and that `python3 -m pip install zstandard` lets the scan read them; do not install it yourself. With no new messages, go to step 5.
 2. Run `ledger.py status`, then read every page with `extract.py show --page N`. `before` is what Claude said and did just before the message; `typed` is the user's own words.
 3. Pick out corrections by meaning, not keywords:
    - `explicit`: "no, use pnpm"
@@ -39,9 +40,11 @@ Scripts, always called with these exact paths:
    ```
    `quote` is short and copied exactly from `typed`. Set `always` only if the user said in so many words that it should apply from now on.
 5. Run `ledger.py propose`. It applies the threshold and the limit of 5; do not add others. If there are none, say so with the number being watched, and stop.
-6. For each proposal, choose a destination:
+6. For each proposal, choose where it goes. `apps` shows where the user corrected it. Use one spec per destination, so each app involved is covered:
    - one project: that project's `CLAUDE.md` (or `AGENTS.md` if that is what it uses). Folders can belong to one project; judge by the work. If the repo is shared with other people, offer `CLAUDE.local.md`
    - several projects: `~/.claude/CLAUDE.md`
+   - Codex: the project's `AGENTS.md`, or `~/.codex/AGENTS.md` for several projects. Codex does not read `CLAUDE.md`
+   - Claude chat or ChatGPT: `claude-chat` or `chatgpt`, which the user pastes in. These apply to every chat, so only use them for rules that make sense everywhere
    - about a skill the user owns: that `SKILL.md`
    - a multi-step procedure: a new skill at `~/.claude/skills/NAME/SKILL.md`, with `disable-model-invocation: true` if it has side effects
    - must hold every time and a machine can check it: propose the rule, and suggest a hook. Create a hook only if the user separately approves it
@@ -52,18 +55,20 @@ Scripts, always called with these exact paths:
    - add: `{"mode": "add", "dest": "/abs/CLAUDE.md", "rule": "..."}`
    - replace: `{"mode": "replace", "dest": "...", "old": "exact existing text", "rule": "..."}`
    - new skill: `{"mode": "create", "dest": ".../SKILL.md", "rule": "one-line summary", "content": "full file"}`
+   - chat app: `{"dest": "claude-chat", "rule": "..."}` or `"chatgpt"`
+   - several destinations, approved and undone together: a list of these
 
    If the preview says the rule never loads where the corrections happened, choose a better destination or say so.
 10. Show each proposal in full: wording, destination, evidence (count, dates, quotes), diff. Ask the user to approve, edit, reject or postpone each one, and wait.
-11. Approved: `ledger.py apply ID`. Edited: preview again and show the new diff; apply once the user confirms it. Rejected or postponed: `ledger.py decide ID reject|postpone`. Then report what changed and where. If `repeated_since_rule` is not empty, suggest `/skill-smith review`.
+11. Approved: `ledger.py apply ID`. Edited: preview again and show the new diff; apply once the user confirms it. Rejected or postponed: `ledger.py decide ID reject|postpone`. Then report what changed and where, and give the user anything they must paste, with the exact place. If `repeated_since_rule` is not empty, suggest `/skill-smith review`.
 
 ## Review
 1. Run `ledger.py review`, and read each destination file.
-2. List every active rule with its flags. Add any you find by reading: rules that contradict each other or another instruction, and rules about files or tools that no longer exist.
+2. List every active rule with its flags. For `cannot check`, ask whether the rule is still pasted there. For `not covered`, suggest adding the app or folder where it was repeated. Add any you find by reading: rules that contradict each other or another instruction, and rules about files or tools that no longer exist.
 3. For a rule the user had to repeat, suggest one fix: reword it, move it (check `rule_loads_there`), or enforce it with a hook.
 4. Change nothing without approval. To reword, use a `replace` spec with the same id, then preview and apply as above.
 
 Repeats come from scans, so if the last scan was a while ago, suggest running `/skill-smith` first.
 
 ## Undo
-Run `ledger.py undo` and report the result. If it refuses because the file was edited later, show the diff and use `--force` only if the user agrees. An undone rule is not proposed again unless the user makes the correction again.
+Run `ledger.py undo` and report the result, including anything the user must remove from a chat app. If it refuses because the file was edited later, show the diff and use `--force` only if the user agrees. An undone rule is not proposed again unless the user makes the correction again.

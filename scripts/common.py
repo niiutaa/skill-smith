@@ -14,6 +14,10 @@ def projects_dir():
     return Path(os.environ.get("SKILL_SMITH_PROJECTS") or config_dir() / "projects")
 
 
+def codex_dir():
+    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+
+
 def data_dir():
     return Path(os.environ.get("SKILL_SMITH_DATA") or config_dir() / "skill-smith")
 
@@ -26,7 +30,7 @@ def now():
 # Order matters: whole blocks and labelled secrets go before the generic shapes.
 _REDACTIONS = [
     ("private-key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S)),
-    ("masked", re.compile(r"<<[A-Z][A-Z_]*_\d+>>")),
+    ("masked", re.compile(r"<\\?<[A-Z][A-Z_]*_\d+>\\?>")),
     ("url-credentials", re.compile(r"(?<=://)[^/\s:@]+:[^/\s@]+(?=@)")),
     ("key", re.compile(
         r"\b(?:sk|pk|rk)[-_][A-Za-z0-9_-]{12,}|\bgh[pousr]_[A-Za-z0-9]{16,}|\bgithub_pat_\w{16,}"

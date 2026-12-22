@@ -1,4 +1,4 @@
-"""Builds synthetic transcripts in the structure Claude Code 2.1.x writes."""
+"""Builds synthetic transcripts: Claude Code 2.1.x, Codex 0.17x, and Claude and ChatGPT data exports."""
 import json
 import uuid
 from pathlib import Path
@@ -42,6 +42,50 @@ class Session:
 
 def paste(text, ident="ab12"):
     return '<pasted_content id="%s">\n%s\n</pasted_content id="%s">' % (ident, text, ident)
+
+
+def codex_session(folder, project, name, texts, thread_source="user"):
+    def line(kind, payload):
+        return {"timestamp": "2026-12-01T10:00:00.000Z", "type": kind, "payload": payload}
+
+    def item(kind, **fields):
+        return line("event_msg", {"type": "item_completed", "item": {"type": kind, "id": str(uuid.uuid4()), **fields}})
+
+    lines = [line("session_meta", {"id": name, "cwd": str(project), "timestamp": "2026-12-01T10:00:00.000Z",
+                                   "source": "vscode", "thread_source": thread_source})]
+    for text in texts:
+        lines += [
+            line("response_item", {"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "<environment_context>always</environment_context>"}]}),
+            item("UserMessage", content=[{"type": "text", "text": text}]),
+            item("CommandExecution", command=["bash", "npm install"]),
+            item("AgentMessage", content=[{"type": "Text", "text": "Done."}])]
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / ("rollout-%s.jsonl" % name)).write_text("".join(json.dumps(x) + "\n" for x in lines))
+
+
+def claude_export(day="2026-12-01"):
+    when = day + "T10:00:00.123456Z"
+    return [{"uuid": "chat-1", "name": "x", "created_at": when, "chat_messages": [
+        {"uuid": "a1", "sender": "assistant", "created_at": when, "parent_message_uuid": "root",
+         "content": [{"type": "text", "text": "A long answer."}]},
+        {"uuid": "h1", "sender": "human", "created_at": when, "parent_message_uuid": "a1",
+         "attachments": [{"extracted_content": "Always use tabs."}],
+         "content": [{"type": "injected_prompt_block", "text": "Always be kind."},
+                     {"type": "text", "text": "shorter answers please"}]}]}]
+
+
+def chatgpt_export():
+    def node(key, parent, role, text, kind="text", **metadata):
+        return {"id": key, "parent": parent, "children": [], "message": {
+            "id": key, "author": {"role": role}, "create_time": 1796169600.5, "metadata": metadata,
+            "content": {"content_type": kind, "parts": [text]}}}
+    nodes = [node("s", "root", "user", "Always hidden.", is_visually_hidden_from_conversation=True),
+             node("c", "s", "user", "Always context.", kind="user_editable_context"),
+             node("a", "c", "assistant", "Another long answer."), node("t", "a", "tool", "Always tool."),
+             node("u", "t", "user", "again, keep it short")]
+    return [{"conversation_id": "gpt-1", "create_time": 1796169600.5, "current_node": "u",
+             "mapping": {"root": {"id": "root", "parent": None, "message": None}, **{n["id"]: n for n in nodes}}}]
 
 
 def scenario(root, project):
