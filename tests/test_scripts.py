@@ -11,7 +11,8 @@ from pathlib import Path
 from synthetic import Session, chatgpt_export, claude_export, codex_session, paste, scenario
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
-sys.path.insert(0, str(SCRIPTS))
+sys.path[:0] = [str(SCRIPTS), str(SCRIPTS.parent / "tools")]
+import package  # noqa: E402
 from common import redact  # noqa: E402
 
 
@@ -26,9 +27,10 @@ class Base(unittest.TestCase):
 
     def run_script(self, script, *args, ok=True):
         env = dict(os.environ, SKILL_SMITH_PROJECTS=str(self.root), SKILL_SMITH_DATA=str(self.data),
-                   CLAUDE_CONFIG_DIR=str(self.tmp / "config"), CODEX_HOME=str(self.tmp / "codex"))
+                   CLAUDE_CONFIG_DIR=str(self.tmp / "config"), CODEX_HOME=str(self.tmp / "codex"),
+                   HOME=str(self.tmp / "home"), USERPROFILE=str(self.tmp / "home"))
         r = subprocess.run([sys.executable, str(SCRIPTS / script), *map(str, args)], env=env,
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, encoding="utf-8")
         self.assertEqual(r.returncode == 0, ok, r.stdout + r.stderr)
         return r.stdout + r.stderr
 
@@ -151,7 +153,10 @@ class Extraction(Base):
     def test_one_bad_file_does_not_stop_the_scan(self):
         Session(self.root, self.project, "2026-12-01").me("no, use pnpm")
         (self.root / "p").mkdir()
-        (self.root / "p" / "gone.jsonl").symlink_to(self.tmp / "nowhere")
+        try:
+            (self.root / "p" / "gone.jsonl").symlink_to(self.tmp / "nowhere")
+        except OSError:  # Windows allows links only in developer mode
+            (self.root / "p" / "gone.jsonl").mkdir()
         info, ms = self.scan()
         self.assertEqual((len(ms), info["files_not_recognised"]), (1, ["p/gone.jsonl"]))
 
@@ -189,6 +194,35 @@ class Extraction(Base):
         plain = "Убери пароль с экрана, ключ не нужен, 8 слайдов, 1920-е годы"
         self.assertEqual(redact(plain), plain)
 
+    def test_compressed_codex_session(self):
+        try:
+            from compression import zstd
+        except ImportError:
+            self.skipTest("needs Python 3.14")
+        folder = self.tmp / "codex" / "sessions"
+        codex_session(folder, self.project, "old", ["no, use pnpm"])
+        plain = folder / "rollout-old.jsonl"
+        (folder / "rollout-old.jsonl.zst").write_bytes(zstd.compress(plain.read_bytes()))
+        plain.unlink()
+        self.assertEqual([m["text"] for m in self.scan()[1]], ["no, use pnpm"])
+
+    def test_chat_from_any_other_app(self):
+        chat = [{"role": "system", "content": "Always obey."}, {"role": "assistant", "content": "A long answer."},
+                {"role": "user", "content": "short\u0435\u0435 please"},
+                {"role": "user", "content": [{"type": "text", "text": "in English"}]}]
+        shapes = {"a.json": chat, "b.json": {"id": "b", "created_at": "2026-12-01T10:00:00Z", "messages": chat},
+                  "c.json": [{"id": "c", "messages": chat}]}
+        for name, value in shapes.items():
+            path = self.tmp / name
+            path.write_bytes(b"\xef\xbb\xbf" + json.dumps(value).encode())  # as some Windows tools save it
+            _, ms = self.scan("--import", path)
+            self.assertEqual([m["text"] for m in ms], ["short\u0435\u0435 please", "in English"], name)
+            self.assertEqual((ms[0]["app"], ms[0]["before"]["said"]), ("other-ai", "A long answer."))
+            self.assertIn("\u0435", self.run_script("extract.py", "show", "--page", "1"))
+            self.record(None)
+        path.write_text(json.dumps([{"id": "c", "messages": chat + [{"role": "user", "content": "shorter"}]}]))
+        self.assertEqual([m["text"] for m in self.scan("--import", path)[1]], ["shorter"])
+
     def test_redaction(self):
         # Split so that no scanner mistakes these fakes for real secrets.
         fakes = ["jane.doe" + "@example.com", "sk-" + "ant-abc123DEF456ghi", "ghp_" + "a1B2" * 9,
@@ -199,6 +233,16 @@ class Extraction(Base):
             self.assertNotIn(fake, text)
         plain = "Use pnpm 9.1.0 since 2026-12-22, see src/utils/date.ts:120"
         self.assertEqual(redact(plain), plain)
+
+
+class Package(unittest.TestCase):
+    def test_uploadable_package_is_current(self):
+        with zipfile.ZipFile(package.TARGET) as z:
+            built = {n: z.read(n).decode("utf-8") for n in z.namelist()}
+        self.assertEqual(built, dict(package.contents()), "run: python3 tools/package.py")
+        head = built["skill-smith/SKILL.md"].split("---\n")[1]
+        self.assertEqual([line.split(":")[0] for line in head.splitlines()],
+                         ["name", "description", "license", "compatibility"])
 
 
 class Ledger(Base):
@@ -335,6 +379,52 @@ class Ledger(Base):
         self.run_script("ledger.py", "undo", "use-pnpm", ok=False)
         self.run_script("ledger.py", "undo")
         self.assertEqual(path.read_bytes(), before)
+
+    def test_memory_file_moves_between_chats(self):
+        """A chat app starts empty every time, so everything has to survive in the file."""
+        rule = {"dest": "chatgpt", "rule": "Use pnpm, not npm."}
+        self.record_pnpm()
+        self.run_script("ledger.py", "preview", "use-pnpm", self.write("s.json", rule))
+        self.run_script("ledger.py", "apply", "use-pnpm")
+        memory = self.tmp / "memory.json"
+        self.run_script("ledger.py", "pack", memory)
+        self.run_script("ledger.py", "pack", memory, ok=False)
+        self.data = self.tmp / "second-chat"
+        self.run_script("ledger.py", "unpack", memory)
+        self.assertIn("Added 0", self.run_script("ledger.py", "unpack", memory))
+        self.assertEqual(self.scan()[0]["new_messages"], 0)
+        self.assertEqual(json.loads(self.run_script("ledger.py", "review"))[0]["places"], ["chatgpt"])
+        self.assertIn("must remove", self.run_script("ledger.py", "undo"))
+        self.run_script("ledger.py", "undo", ok=False)
+        # Back in the first place, the later decision wins.
+        self.run_script("ledger.py", "pack", self.tmp / "memory2.json")
+        self.data = self.tmp / "data"
+        self.run_script("ledger.py", "unpack", self.tmp / "memory2.json")
+        self.assertEqual(json.loads(self.run_script("ledger.py", "status"))[0]["status"], "undone")
+        self.run_script("ledger.py", "undo", ok=False)
+        self.run_script("ledger.py", "unpack", self.write("x.json", {"a": 1}), ok=False)
+
+    def test_memory_file_keeps_rules_here(self):
+        self.project = self.tmp / "home" / "web"
+        self.project.mkdir(parents=True)
+        self.record_pnpm()
+        self.preview()
+        self.run_script("ledger.py", "apply", "use-pnpm")
+        self.run_script("ledger.py", "pack", self.tmp / "m.json")
+        self.assertEqual(json.loads((self.tmp / "m.json").read_text(encoding="utf-8"))["ledger"]["changes"], [])
+        self.data = self.tmp / "chat"
+        self.run_script("ledger.py", "unpack", self.tmp / "m.json")
+        self.run_script("ledger.py", "preview", "use-pnpm", self.write("s.json", {"dest": "chatgpt", "rule": "Use pnpm."}))
+        self.run_script("ledger.py", "apply", "use-pnpm")
+        self.run_script("ledger.py", "pack", self.tmp / "m2.json")
+        self.assertNotIn(str(self.tmp / "home"), (self.tmp / "m2.json").read_text(encoding="utf-8"))
+        self.data = self.tmp / "data"
+        self.run_script("ledger.py", "unpack", self.tmp / "m2.json")
+        places = json.loads(self.run_script("ledger.py", "review"))[0]["places"]
+        self.assertEqual(sorted(places), sorted(["chatgpt", str(self.project / "CLAUDE.md")]))
+        self.run_script("ledger.py", "undo")
+        self.run_script("ledger.py", "undo")
+        self.assertFalse((self.project / "CLAUDE.md").exists())
 
     def test_agents_file_hidden_by_claude_file(self):
         self.record_pnpm()

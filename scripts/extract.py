@@ -6,7 +6,7 @@
 
 One scan takes the newest sessions, up to MAX_PAGES. The rest stay unscanned for the next one, unless --all is given.
 
-Claude Code and Codex sessions are found automatically. Claude chat and ChatGPT need a data export.
+Claude Code and Codex sessions are found automatically. Other apps need an export.
 Nothing is marked as scanned here: `ledger.py record` does that, once the findings are safely stored.
 """
 import argparse
@@ -74,11 +74,12 @@ def discover(args):
     # Oldest first, so a message copied into a fork is credited to the original session.
     for p in sorted(found, key=born):
         if not args.exclude_session or p.stem != args.exclude_session:
-            yield read_claude_code, str(p.relative_to(root)), p
+            yield read_claude_code, p.relative_to(root).as_posix(), p
     found = [p for folder in ("sessions", "archived_sessions") for p in (codex / folder).rglob("rollout-*.jsonl*")
              if p.suffix in (".jsonl", ".zst")]
     for p in sorted(found, key=born):
-        yield read_codex, "codex/" + p.name, p
+        if not args.exclude_session or args.exclude_session not in p.name:
+            yield read_codex, "codex/" + p.name, p
     for name in args.imports:
         p = Path(name).expanduser().resolve()
         if not p.exists():
@@ -187,7 +188,8 @@ if __name__ == "__main__":
     p = sub.add_parser("scan")
     p.add_argument("--exclude-session", default="")
     p.add_argument("--import", dest="imports", action="append", default=[], metavar="PATH",
-                   help="a Claude or ChatGPT data export: .zip, folder or conversations.json")
+                   help="a Claude or ChatGPT data export (.zip, folder or conversations.json), or any chat saved as "
+                        "JSON messages with a role and content")
     p.add_argument("--all", action="store_true", help="no page limit")
     p.set_defaults(run=scan)
     p = sub.add_parser("show")

@@ -8,6 +8,8 @@
   ledger.py apply ID                   write the previewed change (only after approval)
   ledger.py decide ID reject|postpone
   ledger.py review                     active rules, and corrections repeated since
+  ledger.py pack FILE                  save what is known to one file, for another computer or chat
+  ledger.py unpack FILE                add what such a file knows to the ledger here
   ledger.py undo [ID] [--force]        reverse the last applied change, or the last one for that correction
 """
 import argparse
@@ -18,7 +20,7 @@ import re
 import sys
 from pathlib import Path
 
-from common import (codex_dir, config_dir, data_dir, ensure_private_dir, has_secret, now, read_json, redact, squash,
+from common import (codex_dir, config_dir, data_dir, ensure_private_dir, has_secret, now, read_input, read_json, redact, squash,
                     write_json)
 
 SECTION = "## Rules learned from corrections"
@@ -28,6 +30,7 @@ MIN_SESSIONS = 2
 PASTE = {
     "claude-chat": "Claude: Settings > Your Claude (or Account) > Instructions",
     "chatgpt": "ChatGPT: Settings > Personalization > Custom instructions",
+    "other-ai": "the custom instructions of that AI app",
 }
 
 
@@ -69,7 +72,7 @@ def record(args):
         fail("there is no scanned batch to record against")
     by_id = {m["id"]: m for m in batch["messages"]}
     ledger = load()
-    findings = json.loads(Path(args.findings).read_text(encoding="utf-8"))
+    findings = read_input(args.findings)
     added = 0
     for f in findings["corrections"]:
         cid = f["id"]
@@ -289,7 +292,7 @@ def check_text(spec):
 
 def preview(args):
     c = get(load(), args.id)
-    specs = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+    specs = read_input(args.spec)
     specs = specs if isinstance(specs, list) else [specs]
     parts = []
     for spec in specs:
@@ -408,7 +411,7 @@ def review(_):
                 continue
             text = read_text(Path(place["dest"]))
             if text is None:
-                flags.append("stale: %s is gone" % place["dest"])
+                flags.append("stale: %s is not on this computer" % place["dest"])
             elif squash(place["rule"]) not in squash(text):
                 flags.append("stale: the rule was edited or removed by hand in %s" % place["dest"])
         reached = [e for e in again if best(c["places"], e) != "never"]
@@ -423,6 +426,90 @@ def review(_):
                                   "rule_loads_there": best(c["places"], e)} for e in again],
                     "repeated_in_sessions_older_than_rule": len(older)})
     dump(out)
+
+
+def portable(path):
+    """Home folders as ~, so a path means the same on another computer and does not carry the user's name."""
+    home = str(Path.home())
+    return "~" + path[len(home):].replace("\\", "/") if path.startswith(home) else redact(path)
+
+
+def local(path):
+    return str(Path(path).expanduser()) if path.startswith("~") else path
+
+
+def convert(c, change):
+    for e in c.get("evidence") or []:
+        e["project"], e["launch"] = change(e["project"]), change(e["launch"])
+    for p in c.get("places") or []:
+        p["dest"] = change(p["dest"])
+
+
+def pack(args):
+    """Only what still makes sense elsewhere: no file backups, and home folders shortened to ~."""
+    ledger, state = load(), read_json(data_dir() / "state.json", {"seen": []})
+    for c in ledger["corrections"].values():
+        convert(c, portable)
+    ledger["changes"] = [x for x in ledger["changes"] if all(p.get("paste") for p in x["parts"])]
+    for x in ledger["changes"]:
+        convert(x["previous"], portable)
+    path = Path(args.file).expanduser()
+    write_file(path, json.dumps({"skill_smith_memory": 1, "ledger": ledger, "seen": state["seen"]}, indent=1,
+                                ensure_ascii=False))
+    print("Saved %d corrections to %s" % (len(ledger["corrections"]), path))
+
+
+def write_file(path, text):
+    if path.exists():
+        fail("%s already exists" % path)
+    path.write_bytes(text.encode("utf-8"))
+
+
+def unpack(args):
+    given = read_input(args.file)
+    if not isinstance(given, dict) or given.get("skill_smith_memory") != 1:
+        fail("this is not a skill-smith memory file")
+    ledger, added = load(), 0
+
+    def decided(c):
+        return max(c.get("applied_at") or "", c.get("decided_at") or "")
+    for cid, new in given["ledger"]["corrections"].items():
+        if new["status"] not in ("watching", "postponed", "rejected", "undone", "applied"):
+            fail("the memory file is damaged")
+        convert(new, local)
+        c = ledger["corrections"].get(cid)
+        if c is None:
+            ledger["corrections"][cid] = new
+            added += len(new["evidence"])
+            continue
+        known = {e["uuid"] for e in c["evidence"]}
+        fresh = [e for e in new["evidence"] if e["uuid"] not in known]
+        added += len(fresh)
+        evidence = c["evidence"] + fresh
+        if decided(new) > decided(c):  # the latest decision counts
+            places = c.get("places") or [] if c["status"] == new["status"] == "applied" else []
+            there = [p["dest"] for p in new.get("places") or []]
+            c.clear()
+            c.update(new)
+            if places:
+                c["places"] = new["places"] + [p for p in places if p["dest"] not in there]
+        c["evidence"] = evidence
+    have = {(x["correction"], x["applied_at"]): x for x in ledger["changes"]}
+    for x in given["ledger"]["changes"]:
+        mine = have.get((x["correction"], x["applied_at"]))
+        if mine:
+            mine["undone"] = mine["undone"] or x["undone"]
+        elif all(p.get("paste") and p["dest"] in PASTE for p in x["parts"]):
+            convert(x["previous"], local)
+            ledger["changes"].append(x)
+    ledger["changes"].sort(key=lambda x: x["applied_at"])
+    for i, x in enumerate(ledger["changes"], 1):
+        x["number"] = i
+    save(ledger)
+    state = read_json(data_dir() / "state.json", {"version": 1, "seen": [], "files": {}})
+    state["seen"] = sorted(set(state["seen"]) | set(given["seen"]))
+    write_json(data_dir() / "state.json", state)
+    print("Added %d corrections from the memory file." % added)
 
 
 def undo(args):
@@ -515,6 +602,10 @@ if __name__ == "__main__":
     p.add_argument("decision", choices=("reject", "postpone"))
     p.set_defaults(run=decide)
     sub.add_parser("review").set_defaults(run=review)
+    for name, run in (("pack", pack), ("unpack", unpack)):
+        p = sub.add_parser(name)
+        p.add_argument("file")
+        p.set_defaults(run=run)
     p = sub.add_parser("undo")
     p.add_argument("id", nargs="?")
     p.add_argument("--force", action="store_true")

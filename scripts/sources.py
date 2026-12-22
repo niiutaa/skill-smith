@@ -2,6 +2,7 @@
 
 Unrecognised files are reported, never guessed at.
 """
+import hashlib
 import io
 import json
 import re
@@ -275,20 +276,26 @@ def export_files(path):
     if path.is_dir():
         for p in sorted(path.rglob("*.json")):
             if wanted(p.name):
-                yield json.loads(p.read_text(encoding="utf-8"))
+                yield json.loads(p.read_text(encoding="utf-8-sig"))
     elif zipfile.is_zipfile(path):
         with zipfile.ZipFile(path) as z:  # read in memory, never unpacked to disk
             for name in sorted(z.namelist()):
                 if wanted(name):
                     yield json.loads(z.read(name).decode("utf-8"))
     else:
-        yield json.loads(path.read_text(encoding="utf-8"))
+        text = path.read_text(encoding="utf-8-sig")
+        yield [json.loads(line) for line in text.splitlines() if line.strip()] if path.suffix == ".jsonl" \
+            else json.loads(text)
 
 
 def read_export(path):
     found, recognised = [], False
     for conversations in export_files(path):
+        if isinstance(conversations, dict) or (conversations and all(is_message(m) for m in conversations)):
+            conversations = [conversations]  # a single chat
         for c in conversations if isinstance(conversations, list) else []:
+            if isinstance(c, list):
+                c = {"messages": c}
             if not isinstance(c, dict):
                 continue
             if isinstance(c.get("chat_messages"), list) and c.get("uuid"):
@@ -297,7 +304,37 @@ def read_export(path):
             elif isinstance(c.get("mapping"), dict):
                 recognised = True
                 found += chatgpt(c)
+            elif isinstance(c.get("messages"), list) and any(is_message(m) for m in c["messages"]):
+                recognised = True
+                found += other_chat(c)
     return found, recognised
+
+
+def is_message(m):
+    return isinstance(m, dict) and isinstance(m.get("role"), str) and isinstance(m.get("content"), (str, list))
+
+
+def other_chat(c):
+    """The plain role-and-content shape that many AI apps and exporters use."""
+    def when(x):
+        return next((x[k] for k in ("created_at", "create_time", "timestamp", "date") if x.get(k)), "")
+
+    def digest(*parts):
+        return hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:32]
+    messages = [m for m in c["messages"] if is_message(m)]
+    session = str(c.get("id") or c.get("uuid") or digest(messages[0]["content"]))
+    said = ""
+    for i, m in enumerate(messages):
+        role = m["role"].lower()
+        if role in ("assistant", "model", "ai"):
+            said = typed_text(m["content"])
+        elif role in ("user", "human"):
+            text = typed_text(m["content"])
+            if has_words(text):
+                # Without ids, a message is known by its chat, place and words, so a newer export adds nothing twice.
+                yield message("other-ai", str(m.get("id") or digest(session, i, text)), when(m) or when(c), session,
+                              when(c) or when(m), text, context(said, []))
+            said = ""
 
 
 def claude_chat(c):

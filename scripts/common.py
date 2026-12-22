@@ -2,8 +2,14 @@
 import json
 import os
 import re
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
+
+
+for _stream in (sys.stdout, sys.stderr):  # Windows consoles often cannot print every language otherwise
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
 
 
 def config_dir():
@@ -82,8 +88,13 @@ def read_json(path, default):
         return default
 
 
+def read_input(path):
+    """JSON written by the assistant or the user. Some Windows tools start files with a byte order mark."""
+    return json.loads(Path(path).expanduser().read_text(encoding="utf-8-sig"))
+
+
 def write_json(path, value):
-    """Atomic, owner-only."""
+    """Atomic, owner-only. (On Windows the user's own profile folder is what keeps it private.)"""
     ensure_private_dir(path.parent)
     tmp = path.with_name(path.name + ".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)

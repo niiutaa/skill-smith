@@ -1,0 +1,6 @@
+interface:
+  display_name: "skill-smith"
+  short_description: "Turn corrections you keep repeating into permanent rules"
+  default_prompt: "Use $skill-smith to find corrections I keep repeating and propose rules."
+policy:
+  allow_implicit_invocation: false
