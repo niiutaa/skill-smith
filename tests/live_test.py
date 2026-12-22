@@ -33,10 +33,10 @@ def main():
         ledger = tmp / "data" / "ledger.json"
         print("=== FIRST RUN ===")
         run_skill(project, env)
-        first = json.loads(ledger.read_text())["corrections"]
+        first = json.loads(ledger.read_text(encoding="utf-8"))["corrections"]
         print("=== SECOND RUN ===")
         run_skill(project, env)
-        second = json.loads(ledger.read_text())["corrections"]
+        second = json.loads(ledger.read_text(encoding="utf-8"))["corrections"]
 
         quotes = {i: [e["quote"] for e in c["evidence"]] for i, c in first.items()}
         everything = json.dumps(quotes).lower()

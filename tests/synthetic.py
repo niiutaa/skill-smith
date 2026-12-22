@@ -61,7 +61,7 @@ def codex_session(folder, project, name, texts, thread_source="user"):
             item("CommandExecution", command=["bash", "npm install"]),
             item("AgentMessage", content=[{"type": "Text", "text": "Done."}])]
     folder.mkdir(parents=True, exist_ok=True)
-    (folder / ("rollout-%s.jsonl" % name)).write_text("".join(json.dumps(x) + "\n" for x in lines))
+    (folder / ("rollout-%s.jsonl" % name)).write_text("".join(json.dumps(x) + "\n" for x in lines), encoding="utf-8")
 
 
 def claude_export(day="2026-12-01"):

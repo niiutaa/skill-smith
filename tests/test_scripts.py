@@ -36,11 +36,11 @@ class Base(unittest.TestCase):
 
     def scan(self, *args):
         info = json.loads(self.run_script("extract.py", "scan", *args))
-        return info, json.loads((self.data / "batch.json").read_text())["messages"]
+        return info, json.loads((self.data / "batch.json").read_text(encoding="utf-8"))["messages"]
 
     def write(self, name, value):
         path = self.tmp / name
-        path.write_text(json.dumps(value))
+        path.write_text(json.dumps(value), encoding="utf-8")
         return path
 
     def record(self, cid, *evidence, ok=True, **extra):
@@ -80,7 +80,7 @@ class Extraction(Base):
         s.result("always tool output")
         sub = s.path.with_suffix("") / "subagents"
         sub.mkdir(parents=True)
-        (sub / "agent-1.jsonl").write_text(s.path.read_text())
+        (sub / "agent-1.jsonl").write_text(s.path.read_text(encoding="utf-8"), encoding="utf-8")
         _, ms = self.scan()
         self.assertEqual(len(ms), 1)
         self.assertEqual(ms[0]["text"].split(), ["no,", "pnpm", "[PASTE]", "[CODE]", "[QUOTE]"])
@@ -105,13 +105,13 @@ class Extraction(Base):
     def test_forked_copy_is_one_session(self):
         a = Session(self.root, self.project, "2026-12-01").me("no, use pnpm")
         fork = Session(self.root, self.project, "2026-12-01")
-        fork.path.write_text(json.dumps({**a.lines[0], "sessionId": fork.id}) + "\n")
+        fork.path.write_text(json.dumps({**a.lines[0], "sessionId": fork.id}) + "\n", encoding="utf-8")
         self.assertEqual(len(self.scan()[1]), 1)
 
     def test_unknown_format_stops(self):
         folder = self.root / "p"
         folder.mkdir()
-        (folder / "x.jsonl").write_text(json.dumps({"type": "user", "body": "new shape"}) + "\n")
+        (folder / "x.jsonl").write_text(json.dumps({"type": "user", "body": "new shape"}) + "\n", encoding="utf-8")
         self.assertIn("Could not read any", self.run_script("extract.py", "scan", ok=False))
 
     def test_current_session_is_left_for_later(self):
@@ -135,7 +135,7 @@ class Extraction(Base):
 
     def test_chat_exports(self):
         claude, gpt = self.tmp / "conversations.json", self.tmp / "gpt.zip"
-        claude.write_text(json.dumps(claude_export()))
+        claude.write_text(json.dumps(claude_export()), encoding="utf-8")
         with zipfile.ZipFile(gpt, "w") as z:
             z.writestr("conversations-000.json", json.dumps(chatgpt_export()))
             z.writestr("user.json", "{}")
@@ -147,7 +147,7 @@ class Extraction(Base):
         self.record(None)
         # A newer export of the same chats adds nothing.
         newer = self.tmp / "newer.json"
-        newer.write_text(json.dumps(claude_export() + chatgpt_export()))
+        newer.write_text(json.dumps(claude_export() + chatgpt_export()), encoding="utf-8")
         self.assertEqual(self.scan("--import", newer)[0]["new_messages"], 0)
 
     def test_one_bad_file_does_not_stop_the_scan(self):
@@ -220,7 +220,7 @@ class Extraction(Base):
             self.assertEqual((ms[0]["app"], ms[0]["before"]["said"]), ("other-ai", "A long answer."))
             self.assertIn("\u0435", self.run_script("extract.py", "show", "--page", "1"))
             self.record(None)
-        path.write_text(json.dumps([{"id": "c", "messages": chat + [{"role": "user", "content": "shorter"}]}]))
+        path.write_text(json.dumps([{"id": "c", "messages": chat + [{"role": "user", "content": "shorter"}]}]), encoding="utf-8")
         self.assertEqual([m["text"] for m in self.scan("--import", path)[1]], ["shorter"])
 
     def test_redaction(self):
@@ -320,7 +320,7 @@ class Ledger(Base):
         self.assertTrue(claude.exists() and codex.exists())
         flags = json.loads(self.run_script("ledger.py", "review"))[0]["flags"]
         self.assertEqual([f.split(":")[0] for f in flags], ["cannot check"])
-        codex.write_text(codex.read_text().replace("Use pnpm", "Prefer pnpm"))
+        codex.write_text(codex.read_text(encoding="utf-8").replace("Use pnpm", "Prefer pnpm"), encoding="utf-8")
         self.run_script("ledger.py", "undo", ok=False)
         self.assertTrue(claude.exists(), "a refused undo changes nothing")
         self.assertIn("must remove this from ChatGPT", self.run_script("ledger.py", "undo", "--force"))
@@ -331,7 +331,7 @@ class Ledger(Base):
         self.preview()
         self.run_script("ledger.py", "apply", "use-pnpm")
         export = self.tmp / "conversations.json"
-        export.write_text(json.dumps(claude_export("2999-01-01")))
+        export.write_text(json.dumps(claude_export("2999-01-01")), encoding="utf-8")
         self.record("use-pnpm", (self.scan("--import", export)[1][0], "shorter answers"))
         flags = json.loads(self.run_script("ledger.py", "review"))[0]["flags"]
         self.assertEqual([f.split(":")[0] for f in flags], ["not covered"])
@@ -339,24 +339,24 @@ class Ledger(Base):
     def test_undo_keeps_later_edits(self):
         self.record_pnpm()
         path = self.project / "CLAUDE.md"
-        path.write_text("# Web\n")
+        path.write_text("# Web\n", encoding="utf-8")
         self.preview()
         self.run_script("ledger.py", "apply", "use-pnpm")
-        path.write_text(path.read_text() + "\n# Mine\nmy own line\n")
+        path.write_text(path.read_text(encoding="utf-8") + "\n# Mine\nmy own line\n", encoding="utf-8")
         self.run_script("ledger.py", "undo")
-        self.assertEqual(path.read_text(), "# Web\n\n# Mine\nmy own line\n")
+        self.assertEqual(path.read_text(encoding="utf-8"), "# Web\n\n# Mine\nmy own line\n")
 
     def test_undo_stops_if_the_rule_itself_was_edited(self):
         self.record_pnpm()
         self.preview()
         self.run_script("ledger.py", "apply", "use-pnpm")
         path = self.project / "CLAUDE.md"
-        path.write_text(path.read_text().replace("Use pnpm", "Prefer pnpm"))
+        path.write_text(path.read_text(encoding="utf-8").replace("Use pnpm", "Prefer pnpm"), encoding="utf-8")
         self.assertIn("Prefer pnpm", self.run_script("ledger.py", "undo", ok=False))
         self.assertTrue(path.exists())
         self.run_script("ledger.py", "undo", "--force")
         self.assertFalse(path.exists())
-        self.assertIn("Prefer pnpm", next((self.data / "backups").glob("*before-undo*")).read_text())
+        self.assertIn("Prefer pnpm", next((self.data / "backups").glob("*before-undo*")).read_text(encoding="utf-8"))
 
     def test_undo_an_older_rule(self):
         scenario(self.root, self.project)
@@ -366,15 +366,15 @@ class Ledger(Base):
         self.run_script("ledger.py", "record", self.write("f.json", {"corrections": [
             {"id": i, "summary": "x", "evidence": ev} for i in ids]}))
         path = self.project / "CLAUDE.md"
-        path.write_text("# Web\n\nOld line.\n")
+        path.write_text("# Web\n\nOld line.\n", encoding="utf-8")
         before = path.read_bytes()
         for i, spec in zip(ids, ({"mode": "replace", "old": "Old line.", "rule": "New line."},
                                  {"mode": "add", "rule": "Second\nrule."})):
             self.run_script("ledger.py", "preview", i, self.write("s.json", {"dest": str(path), **spec}))
             self.run_script("ledger.py", "apply", i)
         self.run_script("ledger.py", "undo", "use-pnpm")
-        self.assertIn("Old line.", path.read_text())
-        self.assertIn("- Second\n  rule.", path.read_text())
+        self.assertIn("Old line.", path.read_text(encoding="utf-8"))
+        self.assertIn("- Second\n  rule.", path.read_text(encoding="utf-8"))
         self.assertEqual([r["id"] for r in json.loads(self.run_script("ledger.py", "review"))], ["other-rule"])
         self.run_script("ledger.py", "undo", "use-pnpm", ok=False)
         self.run_script("ledger.py", "undo")
@@ -429,19 +429,19 @@ class Ledger(Base):
     def test_agents_file_hidden_by_claude_file(self):
         self.record_pnpm()
         agents, claude = self.project / "AGENTS.md", self.project / "CLAUDE.md"
-        agents.write_text("Be kind.\n")
+        agents.write_text("Be kind.\n", encoding="utf-8")
         self.assertIn(": at start", self.preview(dest=str(agents)))
-        claude.write_text("Be brief.\n")
+        claude.write_text("Be brief.\n", encoding="utf-8")
         self.assertIn(": never", self.preview(dest=str(agents)))
-        claude.write_text("@AGENTS.md\nBe brief.\n")
+        claude.write_text("@AGENTS.md\nBe brief.\n", encoding="utf-8")
         self.assertIn(": at start", self.preview(dest=str(agents)))
     def test_apply_writes_only_what_was_previewed(self):
         self.record_pnpm()
         dest = self.project / "CLAUDE.md"
         self.run_script("ledger.py", "apply", "use-pnpm", ok=False)
-        dest.write_text("Use npm.\nOther.\n")
+        dest.write_text("Use npm.\nOther.\n", encoding="utf-8")
         self.preview(mode="replace", old="Use npm.")
-        dest.write_text("Use npm.  \nOther.\n")
+        dest.write_text("Use npm.  \nOther.\n", encoding="utf-8")
         self.assertIn("changed since", self.run_script("ledger.py", "apply", "use-pnpm", ok=False))
 
     def test_refused_destinations_and_rules(self):
@@ -449,10 +449,10 @@ class Ledger(Base):
         self.preview(dest=str(self.tmp / "config" / "settings.json"), ok=False)
         self.preview(rule="one\ntwo\nthree", ok=False)
         self.preview(rule="Email jane.doe" + "@example.com first.", ok=False)
-        (self.project / "AGENTS.md").write_text("Be kind.\n")
+        (self.project / "AGENTS.md").write_text("Be kind.\n", encoding="utf-8")
         self.assertIn("AGENTS.md", self.preview(ok=False))
         self.preview(dest=str(self.project / "AGENTS.md"))
-        (self.project / "AGENTS.override.md").write_text("Mine.\n")
+        (self.project / "AGENTS.override.md").write_text("Mine.\n", encoding="utf-8")
         self.assertIn("override", self.preview(dest=str(self.project / "AGENTS.md"), ok=False))
 
     def test_review_flags_repeats_and_missing_rules(self):
@@ -462,7 +462,7 @@ class Ledger(Base):
         self.assertEqual(json.loads(self.run_script("ledger.py", "review"))[0]["flags"], [])
         Session(self.root, self.project, "2999-01-01").me("pnpm, again")
         self.record("use-pnpm", (self.scan()[1][0], "pnpm, again"))
-        (self.project / "CLAUDE.md").write_text("nothing\n")
+        (self.project / "CLAUDE.md").write_text("nothing\n", encoding="utf-8")
         entry = json.loads(self.run_script("ledger.py", "review"))[0]
         self.assertEqual([f.split(":")[0] for f in entry["flags"]], ["stale", "ineffective"])
         self.assertEqual(entry["repeated"][0]["rule_loads_there"], "at start")
