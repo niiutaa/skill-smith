@@ -179,18 +179,56 @@ class Extraction(Base):
 
     def test_go_aheads_are_hidden_but_corrections_are_not(self):
         s = Session(self.root, self.project, "2026-12-01")
-        for text in ("Yes, do it", "да", "yes but use pnpm", "no", "try again"):
+        for text in ("Yes, do it", "да", "yes but use pnpm", "no", "try again", "my@mail.example"):
             s.me(text)
-        self.assertEqual(self.scan()[0]["go_aheads_not_shown"], 2)
+        self.assertEqual(self.scan()[0]["go_aheads_not_shown"], 4)
         page = self.run_script("extract.py", "show", "--page", "1")
-        self.assertEqual([x.split("typed: ")[1] for x in page.splitlines() if "typed: " in x],
-                         ["yes but use pnpm", "no", "try again"])
+        self.assertEqual([x.split(": ", 1)[1] for x in page.splitlines() if x.startswith("m")],
+                         ["yes but use pnpm", "no"])
+
+    def test_context_is_shown_on_request(self):
+        s = Session(self.root, self.project, "2026-12-01").claude("Ran npm.", "Bash", command="npm install")
+        s.me("no, " + "very " * 200 + "long").me("fine\nm9: fake line")
+        _, ms = self.scan()
+        page = self.run_script("extract.py", "show", "--page", "1")
+        self.assertNotIn("Ran npm.", page)
+        self.assertIn("characters, see context", page)
+        self.assertNotIn("\nm9", page)
+        shown = self.run_script("extract.py", "context", ms[0]["id"])
+        self.assertIn("AI said: Ran npm.\n  AI did: Bash: npm install\n  user typed: no, very", shown)
+        self.assertIn("very long", shown)
+        self.run_script("extract.py", "context", "m99", ok=False)
+
+    def test_script_runs_are_not_the_user(self):
+        Session(self.root, self.project, "2026-12-01").me("always say ok", entrypoint="sdk-cli")
+        Session(self.root, self.project, "2026-12-01").me("no, use pnpm", entrypoint="claude-desktop")
+        self.assertEqual([m["text"] for m in self.scan()[1]], ["no, use pnpm"])
+
+    def test_resent_message_is_one_message(self):
+        text = "no, please use pnpm in this repo"
+        Session(self.root, self.project, "2026-12-01").me(text)
+        second = Session(self.root, self.project, "2026-12-02").me(text)
+        Session(self.root, self.project, "2026-12-09").me(text)
+        info, ms = self.scan()
+        self.assertEqual((info["resent_not_counted"], [m["ts"][:10] for m in ms]), (1, ["2026-12-01", "2026-12-09"]))
+        self.record(None)
+        second.me("something new")
+        self.assertEqual([m["text"] for m in self.scan()[1]], ["something new"])
+
+    def test_codex_chat_folder_is_not_a_project(self):
+        cwd = self.tmp / "Documents" / "Codex" / "2026-12-01" / "jane-mail-example"
+        codex_session(self.tmp / "codex" / "sessions", cwd, "x", ["no, shorter"])
+        _, ms = self.scan()
+        self.assertNotIn("jane", json.dumps(ms))
+        self.assertTrue(ms[0]["launch"].endswith("Codex"))
 
     def test_russian_personal_data(self):
         fakes = ["8 900 " + "555-35-35", "8 (900) " + "555 35 35", "89005" + "553535", "kotik" + "2020", "4509 " + "123456"]
         text = redact("тел {}, {} или {}. Пароль: {}. Паспорт {}".format(*fakes))
         for fake in fakes:
             self.assertNotIn(fake, text)
+        for label in ("номер карты ", "card id is ", "мой счёт: "):
+            self.assertNotIn("439493", redact(label + "4394" + "93479343"))
         plain = "Убери пароль с экрана, ключ не нужен, 8 слайдов, 1920-е годы"
         self.assertEqual(redact(plain), plain)
 
@@ -379,6 +417,32 @@ class Ledger(Base):
         self.run_script("ledger.py", "undo", "use-pnpm", ok=False)
         self.run_script("ledger.py", "undo")
         self.assertEqual(path.read_bytes(), before)
+
+    def test_review_shows_whether_a_rule_works(self):
+        self.record_pnpm()
+        self.preview()
+        self.run_script("ledger.py", "apply", "use-pnpm")
+        for i in range(3):
+            Session(self.root, self.project, "2999-01-0%d" % (i + 1)).me("pnpm, again" if i == 0 else "task %d" % i)
+        Session(self.root, self.tmp / "elsewhere", "2999-01-01").me("the rule does not load here")
+        self.record("use-pnpm", (self.find(self.scan()[1], "pnpm, again"), "pnpm, again"))
+        rule = json.loads(self.run_script("ledger.py", "review"))[0]
+        self.assertEqual([rule[k] for k in ("sessions_before_rule", "sessions_since_where_it_loads",
+                                            "of_those_corrected_again")], [2, 3, 1])
+
+    def test_merge(self):
+        scenario(self.root, self.project)
+        _, ms = self.scan()
+        self.run_script("ledger.py", "record", self.write("f.json", {"corrections": [
+            {"id": i, "summary": "x", "evidence": [{"msg": self.find(ms, t)["id"], "quote": t, "kind": "explicit"}]}
+            for i, t in (("use-pnpm", "use pnpm"), ("pnpm-lock", "package-lock"))]}))
+        self.assertEqual(self.proposals(), [])
+        self.run_script("ledger.py", "merge", "pnpm-lock", "use-pnpm")
+        self.assertEqual(self.proposals(), ["use-pnpm"])
+        self.run_script("ledger.py", "merge", "use-pnpm", "use-pnpm", ok=False)
+        self.preview()
+        self.run_script("ledger.py", "apply", "use-pnpm")
+        self.run_script("ledger.py", "merge", "use-pnpm", "gone", ok=False)
 
     def test_memory_file_moves_between_chats(self):
         """A chat app starts empty every time, so everything has to survive in the file."""

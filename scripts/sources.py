@@ -176,6 +176,8 @@ def read_claude_code(path):
     shaped = [r for r in turns if isinstance((r.get("message") or {}).get("content"), (str, list)) and r.get("uuid")]
     if len(shaped) < len(turns) or (not turns and any("message" in r for r in records)):
         return [], False
+    if any(str(r.get("entrypoint")).startswith("sdk-") for r in turns):
+        return [], True  # started by a script (`claude -p`), so nobody typed it
     # Newer versions label who sent each message. Only trust unlabelled ones in files without labels.
     labelled = any(isinstance(r.get("origin"), dict) for r in turns)
     launch = next((r["cwd"] for r in records if r.get("cwd")), "")
@@ -247,7 +249,9 @@ def read_codex(path):
     items = [(r, p["item"]) for r, p in payloads if p.get("type") == "item_completed" and isinstance(p.get("item"), dict)]
     if not items and any(p.get("role") == "user" for _, p in payloads):
         return [], False  # another version's layout
-    launch, session = meta.get("cwd") or "", meta.get("id") or path.name.split(".")[0]
+    # Chats without a project get a folder named after their first message. That is not a project, and may be private.
+    launch = re.sub(r"([\\/]Documents[\\/]Codex)[\\/]\d{4}-\d\d-\d\d[\\/].*", r"\1", meta.get("cwd") or "")
+    session = meta.get("id") or path.name.split(".")[0]
     start = meta.get("timestamp") or records[0].get("timestamp")
     found, said, tools = [], "", []
     for rec, item in items:

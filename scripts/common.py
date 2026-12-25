@@ -50,6 +50,8 @@ _REDACTIONS = [
         r"(?i)\b(?:паспорт\w*|серия|снилс|инн|passport)\b[^\d\n]{0,20}\d(?:[ -]?\d){5,13}\b")),
     ("email", re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")),
     ("iban", re.compile(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){3,7}(?: ?[A-Z0-9]{1,3})?\b")),
+    ("number", re.compile(  # any long number that is called a card, an account or an id
+        r"(?i)\b(?:cards?|account|карт\w*|сч[её]т\w*)\b[^\d\n]{0,20}\d(?:[ -]?\d){7,}")),
     ("card", re.compile(r"(?<![\w-])\d(?:[ -]?\d){12,18}(?![\w-])")),
     ("ssn", re.compile(r"\b\d{3}-\d{2}-\d{4}\b")),
     ("phone", re.compile(r"\+\d[\d ().-]{7,}\d|(?<![\w-])8[ -]?\(?\d{3}\)?(?:[ -]?\d){7}(?![\w-])|\(?\b\d{3}\)?[ .-]\d{3}[ .-]\d{4}\b")),

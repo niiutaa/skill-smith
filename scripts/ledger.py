@@ -7,7 +7,8 @@
   ledger.py preview ID SPEC.json       show the exact diff; writes nothing to the destination
   ledger.py apply ID                   write the previewed change (only after approval)
   ledger.py decide ID reject|postpone
-  ledger.py review                     active rules, and corrections repeated since
+  ledger.py merge ID INTO              join two entries that turned out to be the same correction
+  ledger.py review                     active rules, whether they work, and corrections repeated since
   ledger.py pack FILE                  save what is known to one file, for another computer or chat
   ledger.py unpack FILE                add what such a file knows to the ledger here
   ledger.py undo [ID] [--force]        reverse the last applied change, or the last one for that correction
@@ -108,8 +109,11 @@ def record(args):
     save(ledger)
     state_path = data_dir() / "state.json"
     state = read_json(state_path, {"version": 1, "seen": [], "files": {}})
-    state["seen"] = sorted(set(state["seen"]) | {m["uuid"] for m in batch["messages"]})
+    state["seen"] = sorted(set(state["seen"]) | {m["uuid"] for m in batch["messages"]} | set(batch["resent"]))
     state["files"].update(batch["files"])
+    known = state.setdefault("sessions", {})  # needed to tell whether a rule has had a chance to work
+    for m in batch["messages"]:
+        known[m["session"]] = {k: m[k] for k in ("app", "launch", "session_start")}
     state["last_scan"] = now()
     write_json(state_path, state)
     (data_dir() / "batch.json").unlink()
@@ -398,8 +402,26 @@ def repeats(c):
             [e for e in later if e["session_start"] <= c["applied_at"]])
 
 
+def merge(args):
+    ledger = load()
+    old, into = get(ledger, args.id), get(ledger, args.into)
+    if old is into:
+        fail("these are the same entry")
+    if old["status"] == "applied" or any(x["correction"] == args.id for x in ledger["changes"]):
+        fail("%s has a rule or had one, so merge the other way round" % args.id)
+    if old["status"] == "rejected" and into["status"] == "watching":
+        into.update(status="rejected", decided_at=old["decided_at"])  # a rejection must not get lost
+    known = {e["uuid"] for e in into["evidence"]}
+    into["evidence"] += [e for e in old["evidence"] if e["uuid"] not in known]
+    del ledger["corrections"][args.id]
+    save(ledger)
+    (data_dir() / "pending" / (args.id + ".json")).unlink(missing_ok=True)
+    print("%s is now part of %s" % (args.id, args.into))
+
+
 def review(_):
     out = []
+    seen = read_json(data_dir() / "state.json", {}).get("sessions", {}).values()
     for cid, c in load()["corrections"].items():
         if c["status"] != "applied":
             continue
@@ -420,7 +442,10 @@ def review(_):
         if len(reached) < len(again):
             flags.append("not covered: corrected again %d time(s) where the rule does not load"
                          % (len(again) - len(reached)))
-        out.append({"id": cid, "rule": c["rule"], "places": [p["dest"] for p in c["places"]],
+        chances = sum(s["session_start"] > c["applied_at"] and best(c["places"], s) != "never" for s in seen)
+        out.append({"id": cid, "rule": c["rule"], "sessions_before_rule": len(
+                        sessions([e for e in c["evidence"] if e["ts"] <= c["applied_at"]])),
+                    "sessions_since_where_it_loads": chances, "of_those_corrected_again": len(sessions(reached)), "places": [p["dest"] for p in c["places"]],
                     "applied": c["applied_at"][:10], "flags": flags,
                     "repeated": [{"date": e["ts"][:10], "where": where(e), "quote": e["quote"],
                                   "rule_loads_there": best(c["places"], e)} for e in again],
@@ -450,11 +475,12 @@ def pack(args):
     ledger, state = load(), read_json(data_dir() / "state.json", {"seen": []})
     for c in ledger["corrections"].values():
         convert(c, portable)
+    known = {i: {**s, "launch": portable(s["launch"])} for i, s in state.get("sessions", {}).items()}
     ledger["changes"] = [x for x in ledger["changes"] if all(p.get("paste") for p in x["parts"])]
     for x in ledger["changes"]:
         convert(x["previous"], portable)
     path = Path(args.file).expanduser()
-    write_file(path, json.dumps({"skill_smith_memory": 1, "ledger": ledger, "seen": state["seen"]}, indent=1,
+    write_file(path, json.dumps({"skill_smith_memory": 1, "ledger": ledger, "seen": state["seen"], "sessions": known}, indent=1,
                                 ensure_ascii=False))
     print("Saved %d corrections to %s" % (len(ledger["corrections"]), path))
 
@@ -508,6 +534,8 @@ def unpack(args):
     save(ledger)
     state = read_json(data_dir() / "state.json", {"version": 1, "seen": [], "files": {}})
     state["seen"] = sorted(set(state["seen"]) | set(given["seen"]))
+    state["sessions"] = {**{i: {**s, "launch": local(s["launch"])} for i, s in given.get("sessions", {}).items()},
+                         **state.get("sessions", {})}
     write_json(data_dir() / "state.json", state)
     print("Added %d corrections from the memory file." % added)
 
@@ -601,6 +629,10 @@ if __name__ == "__main__":
     p.add_argument("id")
     p.add_argument("decision", choices=("reject", "postpone"))
     p.set_defaults(run=decide)
+    p = sub.add_parser("merge")
+    p.add_argument("id")
+    p.add_argument("into")
+    p.set_defaults(run=merge)
     sub.add_parser("review").set_defaults(run=review)
     for name, run in (("pack", pack), ("unpack", unpack)):
         p = sub.add_parser(name)

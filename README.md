@@ -47,7 +47,7 @@ In Claude Code, type the commands below. In Codex, write `$skill-smith` instead 
 | `/skill-smith` | Scans new messages and proposes up to 5 rules. You approve, edit, reject or postpone each one |
 | `/skill-smith all` | The same, without the size limit for one scan |
 | `/skill-smith import FILE` | The same, including an export from a chat app |
-| `/skill-smith review` | Lists active rules and flags stale, conflicting or ineffective ones |
+| `/skill-smith review` | Lists active rules, shows whether you still had to repeat the correction, and flags stale, conflicting or ineffective ones |
 | `/skill-smith undo` | Reverses the last applied change |
 | `/skill-smith undo RULE` | Reverses one rule and leaves the others in place |
 
@@ -63,7 +63,8 @@ Scripts do what has to be exact: extracting your messages, redacting, counting, 
 
 - A rule is proposed after the same correction in 2 separate sessions, or once if you said it should always apply.
 - Every quote is checked against what you typed. Pasted text, code blocks, quoted text, tool output and subagent messages don't count as evidence.
-- Each scan reads the newest sessions first, up to about 144,000 characters, and the next scan continues with older ones. Plain go-aheads such as "yes, do it" are skipped to save usage.
+- Each scan reads the newest sessions first, up to about 144,000 characters, and the next scan continues with older ones. It reads only your own words, and looks up what the AI did before a message only when it might be a correction. That keeps usage low: about 1,000 messages fit in one scan.
+- Go-aheads such as "yes, do it", runs started by scripts, and the same text sent again after a failed session are not counted.
 - Messages are tracked one by one, so resumed sessions are picked up and forked copies aren't counted twice.
 - A rejected or undone rule comes back only if you make the correction again.
 - Only `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.claude/rules/` and `SKILL.md` files can be written. Settings and hooks can't.

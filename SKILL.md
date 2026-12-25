@@ -13,8 +13,8 @@ allowed-tools: Bash(python3 "${CLAUDE_SKILL_DIR}/scripts/extract.py" *) Bash(pyt
 Requested command: `$ARGUMENTS` (empty means scan; `all` means scan with `--all`; `import FILE` means scan with that export). Follow only that section below. If a placeholder starting with a dollar sign is still visible there, this app does not fill it in: take the command from the user's message.
 
 Scripts, always called with these exact paths. If the folder shows as a placeholder, use the full path of the folder this file is in. If `python3` is not found (common on Windows), use `py -3` or `python`:
-- `python3 "${CLAUDE_SKILL_DIR}/scripts/extract.py"`: `scan`, `show`
-- `python3 "${CLAUDE_SKILL_DIR}/scripts/ledger.py"`: `status`, `record`, `propose`, `preview`, `apply`, `decide`, `review`, `undo`, `pack`, `unpack`
+- `python3 "${CLAUDE_SKILL_DIR}/scripts/extract.py"`: `scan`, `show`, `context`
+- `python3 "${CLAUDE_SKILL_DIR}/scripts/ledger.py"`: `status`, `record`, `merge`, `propose`, `preview`, `apply`, `decide`, `review`, `undo`, `pack`, `unpack`
 
 ## Which app is this?
 - **Claude Code**: everything below applies as written.
@@ -35,20 +35,20 @@ To move between computers, or between a chat app and a computer, use `pack` on o
 
 ## Scan
 1. Run `extract.py scan --exclude-session ${CLAUDE_SESSION_ID}`. Claude Code and Codex are found automatically. Claude chat and ChatGPT need a data export (.zip, folder or `conversations.json`), and other AI apps a chat saved as JSON messages with `role` and `content`: for `import FILE`, add `--import "FILE"`. One scan takes the newest sessions, up to about 6 pages; `--all` removes the limit. Report any `files_not_recognised`. If `codex_files_needing_zstd` is not 0, say how many older Codex sessions were skipped, and that `python3 -m pip install zstandard` lets the scan read them; do not install it yourself. With no new messages, go to step 5.
-2. Run `ledger.py status`, then read every page with `extract.py show --page N`. `before` is what the AI said and did just before the message; `typed` is the user's own words. Plain go-aheads such as "yes, do it" are not shown.
+2. Run `ledger.py status`, then read every page with `extract.py show --page N`. Each line is one message in the user's own words. Plain go-aheads such as "yes, do it" are not shown. For every message that might be a correction, run `extract.py context ID ID ...` (many ids at once) to see what the AI had said and done just before it. Judge only with that context.
 3. Pick out corrections by meaning, not keywords:
    - `explicit`: "no, use pnpm"
    - `reversal`: undoing something the AI did
    - `repeat`: an instruction the user should not have to give again
    - `preference`: "always", "never", "stop doing"
 
-   Test: did the AI do something the user did not want, and would knowing this beforehand have prevented it? If not, leave it out. Leave out new requirements, changes of mind ("actually, make it green instead"), ordinary follow-ups, bug reports, one-off task details, and replies to skill-smith's own proposals. When unsure, leave it out.
-4. Group by underlying cause, reusing an existing id from `status` when the cause is the same, including for rules already applied. Write the findings to a temporary file and run `ledger.py record FILE`, even when there are none (`{"corrections": []}`), so the messages are not read again:
+   Test: did the AI do something the user did not want, and would knowing this beforehand have prevented it? If not, leave it out. Look also for requests that keep coming back in different sessions, such as always having to ask for the same extra step: the AI could have done it unasked. Leave out new requirements, changes of mind ("actually, make it green instead"), ordinary follow-ups, bug reports, one-off task details, and replies to skill-smith's own proposals. When unsure, leave it out.
+4. Group by underlying cause, reusing an existing id from `status` when the cause is the same, including for rules already applied. Write the findings to a temporary file and run `ledger.py record FILE`, even when there are none (`{"corrections": []}`), so the messages are not read again. If `status` shows two entries for one cause, join them with `ledger.py merge ID INTO`:
    ```json
    {"corrections": [{"id": "use-pnpm", "summary": "Uses npm in a pnpm repo", "evidence": [
      {"msg": "m12", "quote": "no, use pnpm", "kind": "explicit", "always": false}]}]}
    ```
-   `quote` is short and copied exactly from `typed`. Set `always` only if the user said in so many words that it should apply from now on.
+   `quote` is short and copied exactly from the message. Set `always` only if the user said in so many words that it should apply from now on.
 5. Run `ledger.py propose`. It applies the threshold and the limit of 5; do not add others. If there are none, say so with the number being watched, and stop. Either way, if `messages_left_for_next_scan` was not 0, end by saying how many older messages are left and that `/skill-smith` again continues with them (`/skill-smith all` reads everything at once and uses more of their limit). If `export_messages_left` was not 0, they must give the same export again.
 6. For each proposal, choose where it goes. `apps` shows where the user corrected it. Use one spec per destination, so each app involved is covered:
    - one project: that project's `CLAUDE.md` (or `AGENTS.md` if that is what it uses). Folders can belong to one project; judge by the work. If the repo is shared with other people, offer `CLAUDE.local.md`
@@ -69,12 +69,12 @@ To move between computers, or between a chat app and a computer, use `pack` on o
    - several destinations, approved and undone together: a list of these
 
    If the preview says the rule never loads where the corrections happened, choose a better destination or say so.
-10. Show each proposal in full: wording, destination, evidence (count, dates, quotes), diff. Ask the user to approve, edit, reject or postpone each one, and wait.
+10. Show each proposal in full: wording, destination, evidence (count, dates, quotes), diff. Ask the user to approve, edit, reject or postpone each one, and wait. If this app has a tool for asking questions, use it. If the user only wanted to see proposals, stop here: they stay available for next time.
 11. Approved: `ledger.py apply ID`. Edited: preview again and show the new diff; apply once the user confirms it. Rejected or postponed: `ledger.py decide ID reject|postpone`. Then report what changed and where, and give the user anything they must paste, with the exact place. If `repeated_since_rule` is not empty, suggest `/skill-smith review`.
 
 ## Review
 1. Run `ledger.py review`, and read each destination file.
-2. List every active rule with its flags. For `cannot check`, ask whether the rule is still pasted there. For `not covered`, suggest adding the app or folder where it was repeated. Add any you find by reading: rules that contradict each other or another instruction, and rules about files or tools that no longer exist.
+2. List every active rule with its flags, and say whether it works: "corrected in `sessions_before_rule` sessions before, and in `of_those_corrected_again` of `sessions_since_where_it_loads` since". With fewer than 5 sessions since, say it is too early to tell. For `cannot check`, ask whether the rule is still pasted there. For `not covered`, suggest adding the app or folder where it was repeated. Add any you find by reading: rules that contradict each other or another instruction, and rules about files or tools that no longer exist.
 3. For a rule the user had to repeat, suggest one fix: reword it, move it (check `rule_loads_there`), or enforce it with a hook.
 4. Change nothing without approval. To reword, use a `replace` spec with the same id, then preview and apply as above.
 
